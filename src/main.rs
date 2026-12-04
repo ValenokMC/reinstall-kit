@@ -5,6 +5,8 @@
 
 mod check;
 mod disk;
+#[cfg(test)]
+mod e2e;
 mod lang;
 mod out;
 mod restore;
@@ -12,6 +14,8 @@ mod scan;
 mod settings;
 mod sync;
 mod sys;
+#[cfg(test)]
+mod testkit;
 mod ui;
 mod update;
 
@@ -25,6 +29,7 @@ use std::sync::mpsc::channel;
 fn headless(job: impl FnOnce(Out) -> i32 + Send) -> (i32, Vec<Msg>) {
     let (tx, rx) = channel();
     let out = Out::new(tx, None);
+    sys::stop_on_ctrl_c(out.stop_flag());
     std::thread::scope(|s| {
         let h = s.spawn(move || job(out));
         let mut o = std::io::stdout();
@@ -149,4 +154,26 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The headless runner hands back the exit code and the messages that are not plain lines (notifications).
+    #[test]
+    fn headless_returns_the_code_and_the_notifications() {
+        let (code, rest) = headless(|o| {
+            o.line("a line goes to the console");
+            o.bytes(1, 2);
+            o.progress(1, 1, "x");
+            o.status("y");
+            o.send(Msg::Toast("title".into(), "text".into()));
+            o.send(Msg::Done(7));
+            7
+        });
+        assert_eq!(code, 7);
+        assert_eq!(rest.len(), 1);
+        assert!(matches!(&rest[0], Msg::Toast(t, x) if t == "title" && x == "text"));
+    }
 }

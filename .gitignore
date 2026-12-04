@@ -7,3 +7,4 @@ logs/
 *.log
 # Rust build files
 target/
+*.rk-part

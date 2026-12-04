@@ -110,6 +110,22 @@ pub fn tokenize(p: &str) -> String {
 }
 
 /// Where an item lives on THIS computer.
+#[cfg(test)]
+static PROFILE_FOR_TESTS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Tests only: this folder is the user profile.
+#[cfg(test)]
+pub fn set_profile_for_tests(v: Option<String>) {
+    *PROFILE_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+/// The user profile folder.
+pub fn user_profile() -> String {
+    #[cfg(test)]
+    if let Some(v) = PROFILE_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return v;
+    }
+    std::env::var("USERPROFILE").unwrap_or_default()
+}
+
 pub fn item_path(m: &Item) -> String {
     if !m.known.is_empty() {
         if let Some(k) = known_folder(&m.known) {
@@ -280,7 +296,18 @@ pub fn bitlocker_on(root: &str) -> bool {
         }
     }
 }
+#[cfg(test)]
+static ENCRYPTED_FOR_TESTS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+/// Tests only: every disk is (or is not) encrypted, whatever it really is.
+#[cfg(test)]
+pub fn set_encrypted_for_tests(v: Option<bool>) {
+    *ENCRYPTED_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
 pub fn is_encrypted(path: &str) -> bool {
+    #[cfg(test)]
+    if let Some(v) = *ENCRYPTED_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()) {
+        return v;
+    }
     match root_of(path) {
         Some(r) if !r.starts_with(r"\\") => bitlocker_on(&r),
         _ => false,
@@ -298,6 +325,27 @@ pub fn low_priority_process() {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         let _ = SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
+    }
+}
+static CTRL_C_FLAG: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> = std::sync::OnceLock::new();
+static CTRL_C_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
+    use std::sync::atomic::Ordering;
+    // Ctrl+C / Ctrl+Break: the first one asks the job to stop cleanly; a second one ends the program as usual.
+    if (kind == 0 || kind == 1) && CTRL_C_HITS.fetch_add(1, Ordering::SeqCst) == 0 {
+        if let Some(f) = CTRL_C_FLAG.get() {
+            f.store(true, Ordering::SeqCst);
+            return BOOL(1);
+        }
+    }
+    BOOL(0)
+}
+/// In a console, Ctrl+C stops a running job the clean way (the file being copied is finished or dropped, nothing is left half-way).
+pub fn stop_on_ctrl_c(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    if CTRL_C_FLAG.set(flag).is_ok() {
+        unsafe {
+            let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(ctrl_handler), true);
+        }
     }
 }
 /// Lowers CPU, disk and memory priority of the calling (working) thread.
@@ -580,17 +628,32 @@ pub fn task_name() -> String {
     task_name_for(&std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
+/// The old shared task "Reinstall Kit" (given by its XML, None = there is none) belongs to the program at `exe`
+/// only when it starts that very exe. A task of another installation is never ours to touch.
+pub fn legacy_belongs_to(legacy_xml: Option<&str>, exe: &str) -> bool {
+    legacy_xml.map(|x| same_exe(&task_command(x), exe)).unwrap_or(false)
+}
+
 /// The old shared task "Reinstall Kit", when it exists AND starts this very exe.
 fn legacy_task_is_mine() -> bool {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    task_xml(TASK_NAME).map(|x| same_exe(&task_command(&x), &exe)).unwrap_or(false)
+    legacy_belongs_to(task_xml(TASK_NAME).as_deref(), &exe)
+}
+
+/// Names of the tasks that "remove the daily task" deletes for the program at `exe`.
+pub fn tasks_to_remove(exe: &str, legacy_xml: Option<&str>) -> Vec<String> {
+    let mut v = vec![task_name_for(exe)];
+    if legacy_belongs_to(legacy_xml, exe) {
+        v.push(TASK_NAME.to_string());
+    }
+    v
 }
 
 /// Removes this installation's daily task (and the old shared one if it is ours). Other installations' tasks stay.
 pub fn unschedule() {
-    task_delete_raw(&task_name());
-    if legacy_task_is_mine() {
-        task_delete_raw(TASK_NAME);
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    for name in tasks_to_remove(&exe, task_xml(TASK_NAME).as_deref()) {
+        task_delete_raw(&name);
     }
 }
 
@@ -607,8 +670,18 @@ fn xml_escape(s: &str) -> String {
 /// StartWhenAvailable: if the computer was off at that time, the copy is made after it is switched on.
 pub fn schedule_daily(time: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    task_register(&task_name(), &task_definition(&exe.to_string_lossy(), time))?;
+    // Migration: the old shared task is replaced by this installation's own, but only when it started this very exe.
+    if legacy_task_is_mine() {
+        task_delete_raw(TASK_NAME);
+    }
+    Ok(())
+}
+
+/// The XML of the daily task for the program at `exe`, starting at `time` ("H:MM" or "HH:MM").
+pub fn task_definition(exe: &str, time: &str) -> String {
     let t = if time.len() == 4 { format!("0{}", time) } else { time.to_string() };
-    let xml = format!(
+    format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Reinstall Kit: daily update of the backup kit</Description></RegistrationInfo>
@@ -626,14 +699,8 @@ pub fn schedule_daily(time: &str) -> Result<(), String> {
   <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--auto</Arguments></Exec></Actions>
 </Task>"#,
         t = t,
-        exe = xml_escape(&exe.to_string_lossy())
-    );
-    task_register(&task_name(), &xml)?;
-    // Migration: the old shared task is replaced by this installation's own, but only when it started this very exe.
-    if legacy_task_is_mine() {
-        task_delete_raw(TASK_NAME);
-    }
-    Ok(())
+        exe = xml_escape(exe)
+    )
 }
 
 // ---- Notification ---------------------------------------------------------------
@@ -718,27 +785,33 @@ mod tests {
         assert_eq!(media_of(r"\\host\share\x"), Media::Network);
     }
 
-    // At most the allowed number of programs run at once, and all of them get their turn.
+    // At most the allowed number of programs run at once, all of them get their turn, and the limit can be changed.
     #[test]
     fn process_gate_limits_and_releases() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        std::thread::scope(|s| {
-            for _ in 0..10 {
-                s.spawn(|| {
-                    let _slot = Slot::take();
-                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(n, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    now.fetch_sub(1, Ordering::SeqCst);
-                });
-            }
-        });
-        assert!(peak.load(Ordering::SeqCst) <= 3);
-        assert_eq!(PROC_GATE.0.lock().unwrap().0, 0);
+        let one_round = |limit: usize| {
+            set_process_limit(limit);
+            let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..10 {
+                    s.spawn(|| {
+                        let _slot = Slot::take();
+                        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+            peak.load(Ordering::SeqCst)
+        };
+        assert!(one_round(3) <= 3);
+        assert_eq!(one_round(1), 1, "one at a time");
+        assert!(one_round(0) == 1, "a limit of zero is read as one, not as a deadlock");
+        set_process_limit(3);
+        assert_eq!(PROC_GATE.0.lock().unwrap().0, 0, "every place was given back");
     }
 
-    // Findings 3 and 7: the lock and the task belong to one installation, not to every copy of the exe.
     #[test]
     fn lock_and_task_names_are_per_installation() {
         let (a, b) = (r"C:\Users\me\AppData\Local\Programs\ReinstallKit", r"C:\rk-test\core\app");
@@ -774,5 +847,85 @@ mod tests {
         assert!(find_in_path("rk-no-such-program-xyz").is_none());
         assert!(find_in_path("rk-no-such-program-xyz").is_none());
         assert!(!has_tool("rk-no-such-program-xyz"));
+    }
+
+    // Finding 7: removing and migrating the daily task never touches another installation's task. Pure functions, no Scheduler.
+    #[test]
+    fn removal_and_migration_of_the_old_shared_task() {
+        let mine = r"C:\Users\me\AppData\Local\Programs\ReinstallKit\ReinstallKit.exe";
+        let theirs = r"C:\rk-test\core\app\ReinstallKit.exe";
+        let legacy_of = |exe: &str| format!("<Task><Actions><Exec><Command>\"{}\"</Command><Arguments>--auto</Arguments></Exec></Actions></Task>", exe);
+        // no old task: only this installation's own task is removed
+        assert_eq!(tasks_to_remove(mine, None), vec![task_name_for(mine)]);
+        // the old shared task starts this exe: it goes too
+        assert_eq!(tasks_to_remove(mine, Some(&legacy_of(mine))), vec![task_name_for(mine), TASK_NAME.to_string()]);
+        // the old shared task starts another copy: it stays, whoever asks
+        assert_eq!(tasks_to_remove(theirs, Some(&legacy_of(mine))), vec![task_name_for(theirs)]);
+        assert_eq!(tasks_to_remove(mine, Some(&legacy_of(theirs))), vec![task_name_for(mine)]);
+        // same program written differently (case, slashes) is the same program
+        assert!(legacy_belongs_to(Some(&legacy_of(&mine.to_uppercase().replace('\\', "/"))), mine));
+        // an old task with no command, or a broken one, is nobody's
+        assert!(!legacy_belongs_to(Some("<Task/>"), mine));
+        assert!(!legacy_belongs_to(Some("garbage <Command>"), mine));
+        assert!(!legacy_belongs_to(None, mine));
+        // two installations never share a name, and neither uses the old shared name
+        assert_ne!(task_name_for(mine), task_name_for(theirs));
+        assert!(![task_name_for(mine), task_name_for(theirs)].contains(&TASK_NAME.to_string()));
+    }
+
+    #[test]
+    fn the_daily_task_definition() {
+        let exe = r"C:\Users\Tom & Jerry\<apps>\ReinstallKit.exe";
+        let x = task_definition(exe, "3:30");
+        assert!(x.contains("<StartBoundary>2024-01-01T03:30:00</StartBoundary>"), "a single-digit hour is padded");
+        assert!(task_definition(exe, "13:00").contains("T13:00:00"));
+        assert!(x.contains("<Arguments>--auto</Arguments>"));
+        assert!(x.contains("<StartWhenAvailable>true</StartWhenAvailable>"), "a missed run is made up for");
+        assert!(x.contains("<RunLevel>LeastPrivilege</RunLevel>"), "no administrator rights");
+        assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        // the path is escaped, so the XML stays valid, and reads back as the same path
+        assert!(x.contains("Tom &amp; Jerry") && x.contains("&lt;apps&gt;"));
+        assert_eq!(task_command(&x), exe);
+        assert!(same_exe(&task_command(&x), exe));
+    }
+
+    #[test]
+    fn xml_helpers_read_what_they_should() {
+        assert_eq!(tag("<a><b>x</b></a>", "b"), "x");
+        assert_eq!(tag("<a></a>", "b"), "");
+        assert_eq!(tag("<b>no end", "b"), "");
+        assert_eq!(tag("</b>x<b>", "b"), "", "an end before the start is nothing");
+        assert_eq!(xml_unescape("a &lt;b&gt; &amp;amp; &quot;c&quot; &apos;d&apos;"), "a <b> &amp; \"c\" 'd'");
+        assert_eq!(xml_escape("a&b<c>\"d\""), "a&amp;b&lt;c&gt;&quot;d&quot;");
+        assert_eq!(xml_unescape(&xml_escape("x & <y> \"z\"")), "x & <y> \"z\"");
+    }
+
+    // Environment variables in paths from settings.
+    #[test]
+    fn paths_expand_and_tokenize() {
+        std::env::set_var("RK_TEST_VAR", r"C:\Some Dir");
+        assert_eq!(expand_env(r"%RK_TEST_VAR%\x"), r"C:\Some Dir\x");
+        assert_eq!(expand_env(r"%RK_NO_SUCH_VAR_XYZ%\x"), r"%RK_NO_SUCH_VAR_XYZ%\x", "an unknown variable is left as written");
+        assert_eq!(expand_env("100%"), "100%");
+        assert_eq!(expand_env("plain"), "plain");
+        assert_eq!(root_of(r"c:\x\y").as_deref(), Some(r"C:\"));
+        assert_eq!(root_of(r"\\srv\share\x").as_deref(), Some(r"\\srv\share\"));
+        assert_eq!(root_of("relative"), None);
+        // an item without a known folder uses its path; a profile token comes back after tokenize
+        let prof = std::env::var("USERPROFILE").unwrap();
+        assert_eq!(tokenize(&format!(r"{}\Documents\a", prof)), r"%USERPROFILE%\Documents\a");
+        assert!(drive_there(r"C:\Windows"));
+        assert!(!drive_there("relative"));
+    }
+
+    // Speed №9 and the load: media is asked cheaply and never fails; free space of a real place is positive.
+    #[test]
+    fn disks_can_be_described() {
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        let root = root_of(&tmp).unwrap();
+        let (free, total) = free_space(&root).unwrap();
+        assert!(total >= free && total > 0);
+        assert!(matches!(media_of(&tmp), Media::Ssd | Media::Hdd | Media::Unknown | Media::Removable | Media::Network));
+        assert_eq!(media_of("relative"), Media::Unknown);
     }
 }

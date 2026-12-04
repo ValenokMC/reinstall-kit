@@ -72,21 +72,27 @@ fn drive_type(root: &str) -> u32 {
     unsafe { GetDriveTypeW(&HSTRING::from(root)) }
 }
 
-/// A network place has no letter to move: it is either marked or not. A hung share must not hang the program.
-fn resolve_unc(path: &str) -> Place {
+/// What the file system says about a network place (this is the part that can hang).
+fn probe_unc(path: &str) -> Place {
+    let present = crate::sys::root_of(path).map(|r| Path::new(&r).exists()).unwrap_or(false);
+    let kit = Path::new(path).join(KIT_FOLDER);
+    if kit.join(MARKER).is_file() {
+        Place::Ready(path.to_string())
+    } else if present {
+        Place::Unmarked(if kit.is_dir() { vec![kit.to_string_lossy().into_owned()] } else { vec![] })
+    } else {
+        Place::Offline
+    }
+}
+
+/// A network place has no letter to move: it is either marked or not. A hung share must not hang the program:
+/// no answer within `limit` counts as "not connected". `probe` is the question asked of the file system.
+fn resolve_unc_with(path: &str, limit: Duration, probe: impl FnOnce(&str) -> Place + Send + 'static) -> Place {
     let path = path.to_string();
-    with_timeout(NET_LIMIT, move || {
-        let present = crate::sys::root_of(&path).map(|r| Path::new(&r).exists()).unwrap_or(false);
-        let kit = Path::new(&path).join(KIT_FOLDER);
-        if kit.join(MARKER).is_file() {
-            Place::Ready(path.clone())
-        } else if present {
-            Place::Unmarked(if kit.is_dir() { vec![kit.to_string_lossy().into_owned()] } else { vec![] })
-        } else {
-            Place::Offline
-        }
-    })
-    .unwrap_or(Place::Offline)
+    with_timeout(limit, move || probe(&path)).unwrap_or(Place::Offline)
+}
+fn resolve_unc(path: &str) -> Place {
+    resolve_unc_with(path, NET_LIMIT, probe_unc)
 }
 
 /// Finds the place that `path` (as written in settings.json) stands for.
@@ -118,7 +124,7 @@ pub fn resolve(path: &str) -> Place {
 
 /// Marker search on every other fixed or removable drive, in parallel.
 fn scan_others(skip: &str, rest: &str) -> (Vec<String>, Vec<String>) {
-    let roots: Vec<String> = ('C'..='Z').map(|c| format!("{}:\\", c)).filter(|r| r != skip && matches!(drive_type(r), 2 | 3)).collect();
+    let roots = other_roots(skip);
     let (mut marked, mut unmarked) = (vec![], vec![]);
     std::thread::scope(|s| {
         let hs: Vec<_> = roots.iter().map(|r| s.spawn(move || find_in(std::slice::from_ref(r), rest))).collect();
@@ -130,6 +136,23 @@ fn scan_others(skip: &str, rest: &str) -> (Vec<String>, Vec<String>) {
         }
     });
     (marked, unmarked)
+}
+
+#[cfg(test)]
+static OTHER_ROOTS_FOR_TESTS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+/// Tests only: these folders (each ending with a backslash) are "the other disks"; no real drive is asked.
+#[cfg(test)]
+pub fn set_other_roots_for_tests(v: Option<Vec<String>>) {
+    *OTHER_ROOTS_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
+/// Roots of the other drives that can hold a kit: fixed and removable ones, not CD drives, empty slots or network drives.
+fn other_roots(skip: &str) -> Vec<String> {
+    #[cfg(test)]
+    if let Some(v) = OTHER_ROOTS_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return v;
+    }
+    ('C'..='Z').map(|c| format!("{}:\\", c)).filter(|r| r != skip && matches!(drive_type(r), 2 | 3)).collect()
 }
 
 fn decide((marked, unmarked): (Vec<String>, Vec<String>), configured_drive_there: bool) -> Place {
@@ -184,6 +207,7 @@ fn hide(file: &Path) {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
 
     fn root(base: &Path, name: &str) -> String {
         let p = base.join(name);
@@ -201,7 +225,7 @@ mod tests {
 
     #[test]
     fn marker_decides_not_the_letter() {
-        let base = std::env::temp_dir().join(format!("rk-disk-test-{}", std::process::id()));
+        let base = crate::testkit::Tmp::new("disk");
         let (real, stranger, empty) = (root(&base, "real"), root(&base, "stranger"), root(&base, "empty"));
         let roots = vec![stranger.clone(), real.clone(), empty.clone()];
 
@@ -255,24 +279,121 @@ mod tests {
         assert_eq!(with_timeout(Duration::from_secs(5), || 7), Some(7));
     }
 
-    // A path on an unreachable host answers "not connected" within the limit (no real network is touched:
-    // the host name is a reserved, never-resolving one).
-    #[test]
-    fn unreachable_network_place_is_offline_quickly() {
-        let t = std::time::Instant::now();
-        let p = resolve(r"\\rk-no-such-host.invalid\share\Backups");
-        assert_eq!(p, Place::Offline);
-        assert!(t.elapsed() < NET_LIMIT + Duration::from_secs(2));
+    // ---- the places, with the list of other disks replaced ----
+    // `resolve` looks at the drive written in settings and at "the other disks" (here: folders given by the test).
+    fn place_in(base: &Path, name: &str) -> String {
+        let p = base.join(name);
+        fs::create_dir_all(&p).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+    /// The same path on "another drive" whose root is `other` (ends with a backslash).
+    fn on_other(other: &str, place: &str) -> String {
+        format!("{}{}", other, &place[3..])
     }
 
-    // Only the letter from settings and drives that can hold a kit are looked at; a letter that does not exist is offline.
     #[test]
-    fn missing_letter_is_offline_or_found_by_marker_only() {
-        // C: exists on every Windows machine and has no marker in a temp-like unique subfolder
-        match resolve(r"C:\rk-no-such-folder-for-test") {
-            Place::Unmarked(v) => assert!(v.is_empty()),
-            Place::Ready(_) | Place::Many(_) => {} // a real disk of this machine carries such a kit: also fine
-            Place::Offline => panic!("C: is connected"),
+    fn resolve_follows_the_marker_to_another_drive() {
+        let sb = crate::testkit::Sandbox::new("resolve");
+        let other = format!("{}\\", sb.place("other").display());
+        let written = place_in(&sb.tmp, "written");
+        // nothing anywhere: the drive is there, no marker -> Unmarked
+        assert_eq!(resolve(&written), Place::Unmarked(vec![]));
+        // a kit folder without a marker is only reported
+        fs::create_dir_all(Path::new(&written).join(KIT_FOLDER)).unwrap();
+        assert_eq!(resolve(&written), Place::Unmarked(vec![format!("{}\\{}", written, KIT_FOLDER)]));
+        // the marker is on the written place: Ready, and current() says the same
+        mark(&written).unwrap();
+        assert_eq!(resolve(&written), Place::Ready(written.clone()));
+        assert_eq!(current(&written), written);
+        // the marker is also on "another drive" under the same path: ambiguous
+        let twin = on_other(&other, &written);
+        fs::create_dir_all(&twin).unwrap();
+        mark(&twin).unwrap();
+        set_other_roots_for_tests(Some(vec![other.clone()]));
+        match resolve(&written) {
+            Place::Many(v) => assert_eq!(v.len(), 2, "{:?}", v),
+            p => panic!("{:?}", p),
         }
+        assert_eq!(current(&written), written, "an ambiguous place is shown as written");
+        // the written place loses its marker (its letter now belongs to another disk): the other one is used
+        fs::remove_file(Path::new(&written).join(KIT_FOLDER).join(MARKER).as_path()).unwrap_or_else(|_| {
+            // the marker is hidden: clear the attribute first
+            let _ = std::process::Command::new("attrib").args(["-h", &format!("{}\\{}\\{}", written, KIT_FOLDER, MARKER)]).output();
+            fs::remove_file(Path::new(&written).join(KIT_FOLDER).join(MARKER)).unwrap();
+        });
+        assert_eq!(resolve(&written), Place::Ready(twin.clone()));
+        assert_eq!(current(&written), twin);
+    }
+
+    #[test]
+    fn a_letter_that_is_not_connected_is_offline_unless_the_marker_is_elsewhere() {
+        let sb = crate::testkit::Sandbox::new("offline");
+        let letter = ('F'..='Z').rev().find(|c| !Path::new(&format!("{}:\\", c)).exists()).unwrap();
+        let written = format!("{}:\\Backups\\Kit", letter);
+        assert_eq!(resolve(&written), Place::Offline);
+        assert_eq!(current(&written), written);
+        // the disk came back under another letter
+        let other = format!("{}\\", sb.place("moved-disk").display());
+        let there = format!("{}Backups\\Kit", other);
+        fs::create_dir_all(&there).unwrap();
+        mark(&there).unwrap();
+        set_other_roots_for_tests(Some(vec![other]));
+        assert_eq!(resolve(&written), Place::Ready(there));
+    }
+
+    #[test]
+    fn marking_a_place_creates_only_its_kit_folder() {
+        let tmp = crate::testkit::Tmp::new("mark");
+        let place = place_in(&tmp, "disk");
+        mark(&place).unwrap();
+        let names: Vec<String> = fs::read_dir(&place).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec![KIT_FOLDER.to_string()]);
+        let text = fs::read_to_string(Path::new(&place).join(KIT_FOLDER).join(MARKER)).unwrap();
+        assert!(text.contains(&place), "the marker says where it was made");
+        // the marker is hidden
+        use std::os::windows::fs::MetadataExt;
+        assert!(fs::metadata(Path::new(&place).join(KIT_FOLDER).join(MARKER)).unwrap().file_attributes() & 0x2 != 0);
+        // marking a place that does not exist yet creates the folders (the user asked for it)
+        let deep = format!("{}\\new\\deeper", place);
+        mark(&deep).unwrap();
+        assert!(Path::new(&deep).join(KIT_FOLDER).join(MARKER).is_file());
+    }
+
+    // ---- a network place, with a stand-in for the file system ----
+    #[test]
+    fn a_network_place_that_does_not_answer_is_offline_after_the_limit() {
+        let t = std::time::Instant::now();
+        let p = resolve_unc_with(r"\\nas\share\kit", Duration::from_millis(80), |_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            Place::Ready("never".into())
+        });
+        assert_eq!(p, Place::Offline);
+        assert!(t.elapsed() < Duration::from_millis(1000), "the caller did not wait for the share");
+    }
+
+    #[test]
+    fn a_network_place_that_answers_is_taken_as_it_is() {
+        let ok = |_: &str| Place::Ready(r"\\nas\share\kit".into());
+        assert_eq!(resolve_unc_with(r"\\nas\share\kit", Duration::from_secs(5), ok), Place::Ready(r"\\nas\share\kit".into()));
+        assert_eq!(resolve_unc_with(r"\\nas\share\kit", Duration::from_secs(5), |_| Place::Unmarked(vec![])), Place::Unmarked(vec![]));
+        // the real probe on a folder: marked -> Ready, a plain folder -> Unmarked, no such folder -> Offline
+        let tmp = crate::testkit::Tmp::new("unc");
+        let place = place_in(&tmp, "p");
+        assert_eq!(probe_unc(&place), Place::Unmarked(vec![]));
+        mark(&place).unwrap();
+        assert_eq!(probe_unc(&place), Place::Ready(place.clone()));
+        let nothing = format!("{}:\\rk-nowhere", ('F'..='Z').rev().find(|c| !Path::new(&format!("{}:\\", c)).exists()).unwrap());
+        assert_eq!(probe_unc(&nothing), Place::Offline);
+    }
+
+    #[test]
+    fn decide_covers_every_combination() {
+        let m = |n: usize| (0..n).map(|i| format!("m{}", i)).collect::<Vec<_>>();
+        assert_eq!(decide((m(1), vec![]), false), Place::Ready("m0".into()), "found by the marker even if the written drive is gone");
+        assert_eq!(decide((m(1), vec!["u".into()]), true), Place::Ready("m0".into()));
+        assert_eq!(decide((m(2), vec![]), true), Place::Many(m(2)));
+        assert_eq!(decide((m(3), vec![]), false), Place::Many(m(3)));
+        assert_eq!(decide((vec![], vec!["u".into()]), true), Place::Unmarked(vec!["u".into()]));
+        assert_eq!(decide((vec![], vec!["u".into()]), false), Place::Offline);
     }
 }

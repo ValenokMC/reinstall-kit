@@ -966,11 +966,9 @@ mod tests {
     }
 
     // ---- helpers ----
-    fn base(name: &str) -> PathBuf {
-        let b = std::env::temp_dir().join(format!("rk-t-{}-{}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&b);
-        fs::create_dir_all(&b).unwrap();
-        b
+    // a folder that goes away with the test, also when it fails
+    fn base(name: &str) -> crate::testkit::Tmp {
+        crate::testkit::Tmp::new(name)
     }
     fn ctl(threads: usize) -> Ctl {
         Ctl::new(None, threads)
@@ -1358,5 +1356,254 @@ mod tests {
         assert!(list_par(&long(&b.join("nope")), &f, 6, &mut e3).is_empty() && list(&long(&b.join("nope")), &f, &mut e4).is_empty());
         assert_eq!((e3.len(), e4.len()), (1, 1));
         let _ = fs::remove_dir_all(&b);
+    }
+
+    // ---- more of the core: long paths, sizes, progress, links, stop, every thread count ----
+    #[test]
+    fn paths_longer_than_260_characters_are_copied() {
+        let b = base("longpath");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        let mut deep = src.clone();
+        while deep.to_string_lossy().len() < 330 {
+            deep = deep.join("a-rather-long-folder-name");
+        }
+        fs::create_dir_all(long(&deep)).unwrap();
+        fs::write(long(&deep).join("leaf.txt"), "deep").unwrap();
+        fs::write(long(&deep).join("лист с пробелами.txt"), "глубоко").unwrap();
+        let mut errs = vec![];
+        let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs);
+        assert_eq!((st.copied, st.errors), (2, 0), "{:?}", errs);
+        assert_eq!(tree(&src), tree(&dst));
+        // a second run changes nothing
+        assert_eq!(sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs).copied, 0);
+        // and a deleted file leaves through the old versions, also at this depth
+        fs::remove_file(long(&deep).join("leaf.txt")).unwrap();
+        let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs);
+        assert_eq!((st.versioned, st.errors), (1, 0), "{:?}", errs);
+        assert_eq!(tree(&ver).len(), 1);
+    }
+
+    #[test]
+    fn folder_size_is_measured_with_a_limit() {
+        let b = base("measure");
+        put(&b.join("a/one"), "12345");
+        put(&b.join("a/b/two"), "123");
+        put(&b.join("three"), "");
+        assert_eq!(measure(&b, 10_000), (8, false));
+        assert_eq!(measure(&b.join("no-such-folder"), 10_000), (0, false));
+        // a limit of 0 ms cuts the walk short instead of stalling
+        let (_, cut) = measure(&b, 0);
+        let _ = cut; // timing dependent: only that it returns
+    }
+
+    #[test]
+    fn progress_counts_and_reports_at_most_a_few_times_a_second() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = Ctl::new(Some(Out::new(tx, None)), 3);
+        assert_eq!(c.threads(), 3);
+        c.set_threads(0);
+        assert_eq!(c.threads(), 1, "never fewer than one thread");
+        c.set_threads(1000);
+        assert_eq!(c.threads(), 16, "never an absurd number");
+        c.plan(1000);
+        c.plan(500);
+        assert_eq!(c.total(), 1500);
+        for _ in 0..1000 {
+            c.add(1);
+        }
+        let n = rx.try_iter().count();
+        assert!(n <= 3, "a burst of 1000 steps is reported {} times", n); // about ten a second at most
+        c.report(true);
+        match rx.try_iter().last() {
+            Some(crate::out::Msg::Bytes(d, t)) => assert_eq!((d, t), (1000, 1500)),
+            _ => panic!("a forced report is sent"),
+        }
+        assert_eq!(c.done(), 1000);
+        // without a listener nothing happens
+        let quiet = Ctl::new(None, 1);
+        quiet.add(5);
+        quiet.report(true);
+        assert!(!quiet.stopped());
+    }
+
+    #[test]
+    fn the_stop_flag_of_the_out_reaches_the_job() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let out = Out::new(tx, None);
+        let c = Ctl::new(Some(out.clone()), 1);
+        assert!(!c.stopped());
+        out.stop_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(c.stopped() && out.stopped());
+    }
+
+    #[test]
+    fn a_stop_request_ends_the_pool_with_whole_files_only() {
+        let b = base("stoppool");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        for i in 0..200 {
+            put(&src.join(format!("d{}/f{}.txt", i % 10, i)), &format!("content {}", i));
+        }
+        let c = ctl(4);
+        c.request_stop();
+        let mut errs = vec![];
+        let st = sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
+        assert!(st.stopped);
+        assert!(find_parts(&dst).is_empty());
+        for (rel, bytes) in tree(&dst) {
+            assert_eq!(fs::read(src.join(&rel)).unwrap(), bytes, "{} is whole", rel);
+        }
+        // the next run completes the set
+        let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(4), &mut errs);
+        assert!(!st.stopped);
+        assert_eq!(tree(&src), tree(&dst));
+    }
+
+    // Speed №3: whatever the number of threads, the result is the same.
+    #[test]
+    fn every_thread_count_gives_the_same_result() {
+        let b = base("threads");
+        let src = b.join("src");
+        for i in 0..120u64 {
+            put(&src.join(format!("d{}/f{}.bin", i % 7, i)), &"x".repeat((i * 37 % 500) as usize + 1));
+        }
+        put(&src.join("big/big.bin"), &"y".repeat(100));
+        let want = tree(&src);
+        for n in [1usize, 2, 3, 8, 16] {
+            let dst = b.join(format!("dst{}", n));
+            let mut errs = vec![];
+            let st = sync(&src, &dst, &b.join(format!("ver{}", n)), &[], &[], false, &ctl(n), &mut errs);
+            assert_eq!((st.copied, st.errors), (121, 0), "{} threads: {:?}", n, errs);
+            assert_eq!(tree(&dst), want, "{} threads", n);
+        }
+    }
+
+    // Speed №2: the kit side is read as one listing and compared by name without regard to case.
+    #[test]
+    fn comparison_uses_the_listing_and_ignores_case_of_names() {
+        let b = base("casemap");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("Report.TXT"), "same");
+        put(&src.join("Sub/New.txt"), "new");
+        let mut errs = vec![];
+        assert_eq!(sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs).copied, 2);
+        // the kit's copy got renamed in case by something else: still the same file, nothing is copied or moved
+        fs::rename(dst.join("Report.TXT"), dst.join("report.txt")).unwrap();
+        let plan = plan_sync(&src, &dst, &ver, None, &[], &[], 2, &mut errs);
+        assert!(plan.tasks.is_empty() && plan.extras.is_empty(), "{} tasks, {} extras", plan.tasks.len(), plan.extras.len());
+        // an extra file in the kit is found as an extra (goes to the old versions), a missing one as a task
+        put(&dst.join("only-in-kit.txt"), "x");
+        fs::remove_file(src.join("Sub/New.txt")).unwrap();
+        put(&src.join("Sub/Other.txt"), "other");
+        let plan = plan_sync(&src, &dst, &ver, None, &[], &[], 2, &mut errs);
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.extras.len(), 2);
+    }
+
+    // Finding 15 (kept as it is): links and junctions are not followed, so a loop cannot happen and nothing is copied twice.
+    #[test]
+    fn junctions_are_skipped_not_followed() {
+        let b = base("junction");
+        let (src, dst, ver, elsewhere) = (b.join("src"), b.join("dst"), b.join("ver"), b.join("elsewhere"));
+        put(&src.join("real.txt"), "real");
+        put(&elsewhere.join("secret.txt"), "not part of the set");
+        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(src.join("link")).arg(&elsewhere).output().map(|o| o.status.success()).unwrap_or(false);
+        if !ok {
+            return; // cannot make a junction here: nothing to test
+        }
+        // and a loop: a junction back to the parent
+        let _ = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(elsewhere.join("loop")).arg(&src).output();
+        let mut errs = vec![];
+        let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs);
+        assert_eq!((st.copied, st.errors), (1, 0), "{:?}", errs);
+        assert_eq!(tree(&dst), vec![("real.txt".to_string(), b"real".to_vec())]);
+        // removing the junction does not delete what it pointed to
+        let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(src.join("link")).output();
+        let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(elsewhere.join("loop")).output();
+        assert!(elsewhere.join("secret.txt").is_file());
+    }
+
+    // Speed №4: a leftover temp file from a crashed run is simply overwritten.
+    #[test]
+    fn a_crashed_runs_leftover_is_overwritten_even_when_read_only() {
+        let b = base("leftover");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("x.txt"), "fresh");
+        put(&dst.join("x.txt.rk-part"), "half of an old copy");
+        let mut perm = fs::metadata(dst.join("x.txt.rk-part")).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(dst.join("x.txt.rk-part"), perm).unwrap();
+        let mut errs = vec![];
+        let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(1), &mut errs);
+        assert_eq!((st.copied, st.errors), (1, 0), "{:?}", errs);
+        assert_eq!(fs::read_to_string(dst.join("x.txt")).unwrap(), "fresh");
+        assert!(find_parts(&dst).is_empty());
+    }
+
+    #[test]
+    fn copy_dir_keeps_newer_files_and_never_deletes() {
+        let b = base("copydir");
+        let (src, dst) = (b.join("kit"), b.join("pc"));
+        put(&src.join("a.txt"), "from the kit");
+        put(&src.join("b.txt"), "from the kit");
+        put(&src.join("c.txt"), "from the kit");
+        put(&dst.join("b.txt"), "newer on the computer, longer");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new().write(true).open(dst.join("b.txt")).unwrap().set_modified(later).unwrap();
+        put(&dst.join("mine.txt"), "only here");
+        let mut errs = vec![];
+        let dry = copy_dir(&src, &dst, true, true, &ctl(2), &mut errs);
+        assert_eq!(dry.copied, 2);
+        assert!(!dst.join("a.txt").exists(), "a dry run writes nothing");
+        let st = copy_dir(&src, &dst, true, false, &ctl(2), &mut errs);
+        assert_eq!((st.copied, st.errors), (2, 0), "{:?}", errs);
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "newer on the computer, longer");
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "from the kit");
+        assert!(dst.join("mine.txt").is_file());
+        // without "keep newer" the kit wins
+        let st = copy_dir(&src, &dst, false, false, &ctl(2), &mut errs);
+        assert_eq!(st.copied, 1);
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "from the kit");
+    }
+
+    #[test]
+    fn parts_are_found_everywhere_except_in_the_old_versions() {
+        let b = base("findparts");
+        put(&b.join("files/a/x.txt.rk-part"), "1");
+        put(&b.join("files/deep/er/y.rk-part"), "2");
+        put(&b.join("_versions/2026-01-01/files/z.rk-part"), "3");
+        put(&b.join("files/fine.txt"), "4");
+        let mut found: Vec<String> = find_parts(&b).into_iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        found.sort();
+        assert_eq!(found, vec!["x.txt.rk-part", "y.rk-part"]);
+        assert!(find_parts(&b.join("nothing-here")).is_empty());
+    }
+
+    #[test]
+    fn purging_what_is_not_there_is_not_an_error() {
+        let b = base("purge0");
+        assert_eq!(purge_dir(&b.join("missing")).unwrap(), 0);
+        let (n, errs) = purge_matching(&b.join("missing"), &["*.pem".to_string()]);
+        assert_eq!((n, errs.len()), (0, 0));
+        put(&b.join("keys/a.pem"), "1");
+        put(&b.join("keys/b.txt"), "2");
+        put(&b.join("c.PEM"), "3");
+        let (n, errs) = purge_matching(&b, &["*.pem".to_string()]);
+        assert_eq!((n, errs.len()), (2, 0));
+        assert!(b.join("keys/b.txt").is_file() && !b.join("c.PEM").exists());
+    }
+
+    #[test]
+    fn patterns_more() {
+        let x = f(&["*.TMP", "/Cache/**", "build/**", "a?c", "node_modules/**"]);
+        assert!(x.excluded("deep/er/file.tmp"));
+        assert!(x.excluded("cache/anything/at/all"));
+        assert!(!x.excluded("sub/cache/file"), "a leading slash means the top of the folder");
+        assert!(x.excluded("sub/build/out.o"));
+        assert!(x.excluded("abc") && x.excluded("AXC") && !x.excluded("ac") && !x.excluded("abbc"));
+        assert!(x.dir_excluded("a/node_modules") && !x.dir_excluded("a/src"));
+        assert!(f(&[]).is_empty() && !x.is_empty());
+        assert!(!f(&[]).excluded("anything"));
+        // Cyrillic is compared without regard to case
+        assert!(f(&["*.ТМП"]).excluded("файл.тмп"));
     }
 }

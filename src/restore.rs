@@ -97,7 +97,7 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
         if moved {
             // The drive this folder lived on does not exist here: put it inside the user profile instead.
             // The whole folder name of the item is kept, so two items never end up in one folder.
-            dst = format!(r"{}\Restored\{}", std::env::var("USERPROFILE").unwrap_or_default(), m.dest);
+            dst = format!(r"{}\Restored\{}", sys::user_profile(), m.dest);
         }
         let mut errs = vec![];
         let plan = plan_restore(&src, Path::new(&dst), step_name == "folders", ctl.threads(), &mut errs);
@@ -385,5 +385,50 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(group: &str) -> Item {
+        Item { group: group.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn items_are_restored_in_three_groups() {
+        assert_eq!(step_of(&item("secrets")), "secrets");
+        for g in ["personal", "projects", "custom"] {
+            assert_eq!(step_of(&item(g)), "folders", "{}", g);
+        }
+        for g in ["apps", "browsers", "", "anything else"] {
+            assert_eq!(step_of(&item(g)), "apps", "{}", g);
+        }
+    }
+
+    #[test]
+    fn text_files_are_read_in_either_encoding() {
+        let tmp = crate::testkit::Tmp::new("encoding");
+        let utf16: Vec<u8> = [0xffu8, 0xfe].into_iter().chain("Привет, мир".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+        crate::testkit::put_bytes(&tmp.join("u16.txt"), &utf16);
+        crate::testkit::put_bytes(&tmp.join("u8.txt"), "\u{feff}Привет, мир".as_bytes());
+        crate::testkit::put_bytes(&tmp.join("plain.txt"), b"plain");
+        crate::testkit::put_bytes(&tmp.join("empty.txt"), b"");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("u16.txt")), "Привет, мир");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("u8.txt")), "Привет, мир");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("plain.txt")), "plain");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("empty.txt")), "");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("missing.txt")), "");
+    }
+
+    // A task exported on the old Windows carries the old user id; it is removed so the task gets the new user's.
+    #[test]
+    fn user_ids_are_removed_from_exported_tasks() {
+        assert_eq!(strip_user_id("<a><UserId>S-1-5-21-1</UserId><b/></a>"), "<a><b/></a>");
+        assert_eq!(strip_user_id("<UserId>x</UserId><UserId>y</UserId>z"), "z");
+        assert_eq!(strip_user_id("no ids here"), "no ids here");
+        assert_eq!(strip_user_id("</UserId>broken<UserId>"), "</UserId>broken<UserId>", "a reversed pair is left alone");
+        assert_eq!(strip_user_id("<UserId>open only"), "<UserId>open only");
     }
 }

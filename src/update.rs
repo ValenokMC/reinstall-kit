@@ -203,6 +203,8 @@ fn collect_inventory(s: &Settings, items: &[&Item], dir: &Path) -> Vec<String> {
         // How the system was laid out - for reference; the kit never changes these things itself.
         let layout = sc.spawn(|| {
             let mut layout = String::from("Drives:\r\n");
+            // (tests do not ask the real disks)
+            #[cfg(not(test))]
             for d in sys::drives() {
                 layout += &format!("  {} {:<14} {:>8.0} GB, free {:>8.0} GB{}\r\n", d.root, d.label, d.total as f64 / 1073741824.0, d.free as f64 / 1073741824.0, if d.enc { ", BitLocker" } else { "" });
             }
@@ -382,7 +384,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
 fn copy_program_into(kit: &Path) {
     let dir = kit.join("_kit");
     let _ = fs::create_dir_all(&dir);
-    if let Ok(exe) = std::env::current_exe() {
+    #[cfg(test)]
+    let exe: std::io::Result<PathBuf> = Ok(app_dir().join("ReinstallKit.exe")); // a small stand-in: the test program itself is big
+    #[cfg(not(test))]
+    let exe = std::env::current_exe();
+    if let Ok(exe) = exe {
         let target = dir.join("ReinstallKit.exe");
         if !same_file(&exe, &target) {
             let _ = fs::copy(&exe, &target);
@@ -755,5 +761,159 @@ mod tests {
         assert_eq!(wsl_path("a"), None);
         assert_eq!(wsl_path(r"\\server\share"), None);
         assert_eq!(wsl_path(""), None);
+    }
+
+    #[test]
+    fn small_helpers() {
+        assert_eq!(pad("ab", 5), "ab   ");
+        assert_eq!(pad("abcdef", 4), "abc…");
+        assert_eq!(pad("абв", 3), "абв");
+        assert_eq!(pad("", 2), "  ");
+        assert_eq!(csv("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv(""), "\"\"");
+        assert_eq!(safe_name(r#"a\b/c:d*e?f"g<h>i|j"#), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(safe_name("Норм имя"), "Норм имя");
+        let u = utf16_bytes("aб");
+        assert_eq!(u, vec![0xff, 0xfe, b'a', 0, 0x31, 0x04]);
+    }
+
+    #[test]
+    fn same_file_means_same_size_and_time() {
+        let tmp = crate::testkit::Tmp::new("samefile");
+        let (a, b) = (tmp.join("a"), tmp.join("b"));
+        crate::testkit::put(&a, "12345");
+        crate::testkit::put(&b, "12345");
+        let t = fs::metadata(&a).unwrap().modified().unwrap();
+        fs::OpenOptions::new().write(true).open(&b).unwrap().set_modified(t).unwrap();
+        assert!(same_file(&a, &b));
+        fs::OpenOptions::new().write(true).open(&b).unwrap().set_modified(t + std::time::Duration::from_secs(1)).unwrap();
+        assert!(same_file(&a, &b), "within 2 seconds counts as the same");
+        fs::OpenOptions::new().write(true).open(&b).unwrap().set_modified(t + std::time::Duration::from_secs(60)).unwrap();
+        assert!(!same_file(&a, &b));
+        crate::testkit::put(&b, "123456");
+        assert!(!same_file(&a, &b), "another size");
+        assert!(!same_file(&a, &tmp.join("missing")));
+        assert!(age_days(&a).unwrap() < 1.0 && age_days(&tmp.join("missing")).is_none());
+    }
+
+    // Speed №9: the program file is not copied into the kit again while it is the same.
+    #[test]
+    fn the_program_is_copied_into_the_kit_once() {
+        let sb = crate::testkit::Sandbox::new("copyprog");
+        let kit = sb.tmp.join("kit");
+        fs::create_dir_all(&kit).unwrap();
+        fs::write(sb.app.join("settings.json"), "{}").unwrap();
+        fs::write(sb.app.join("catalog.json"), "{\"apps\": []}").unwrap();
+        copy_program_into(&kit);
+        let target = kit.join("_kit").join("ReinstallKit.exe");
+        assert_eq!(fs::read(&target).unwrap(), b"stub");
+        assert!(kit.join("_kit/settings.json").is_file() && kit.join("_kit/catalog.json").is_file());
+        assert!(kit.join("Open Reinstall Kit.cmd").is_file());
+        let cmd = fs::read_to_string(kit.join("Open Reinstall Kit.cmd")).unwrap();
+        assert!(cmd.contains("_kit\\ReinstallKit.exe") && cmd.contains("\r\n"));
+        // the same file is left alone: its time does not change
+        let t = fs::metadata(&target).unwrap().modified().unwrap();
+        copy_program_into(&kit);
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), t);
+        // a newer program replaces it
+        fs::write(sb.app.join("ReinstallKit.exe"), b"stub of a newer version").unwrap();
+        copy_program_into(&kit);
+        assert_eq!(fs::read(&target).unwrap(), b"stub of a newer version");
+    }
+
+    #[test]
+    fn copy_tree_overwrites_and_adds() {
+        let tmp = crate::testkit::Tmp::new("copytree");
+        crate::testkit::put(&tmp.join("from/a.txt"), "new a");
+        crate::testkit::put(&tmp.join("from/sub/b.txt"), "b");
+        crate::testkit::put(&tmp.join("to/a.txt"), "old a");
+        crate::testkit::put(&tmp.join("to/keep.txt"), "keep");
+        copy_tree(&tmp.join("from"), &tmp.join("to"));
+        assert_eq!(fs::read_to_string(tmp.join("to/a.txt")).unwrap(), "new a");
+        assert_eq!(fs::read_to_string(tmp.join("to/sub/b.txt")).unwrap(), "b");
+        assert!(tmp.join("to/keep.txt").is_file(), "nothing else is touched");
+        copy_tree(&tmp.join("missing"), &tmp.join("to2")); // no source: no panic
+    }
+
+    // The lists collected once go into each kit; tasks and startup are rebuilt, Wi-Fi never goes to a plain disk.
+    #[test]
+    fn inventory_is_saved_into_the_kit() {
+        let sb = crate::testkit::Sandbox::new("inventory");
+        let (kit, lists) = (sb.tmp.join("kit"), sb.tmp.join("lists"));
+        crate::testkit::put(&lists.join("installed-programs.csv"), "programs");
+        crate::testkit::put(&lists.join("tasks/new-task.xml"), "new");
+        crate::testkit::put(&kit.join("inventory/tasks/old-task.xml"), "old");
+        crate::testkit::put(&kit.join("inventory/other.txt"), "kept");
+        let mut s = Settings::default();
+        s.inventory = crate::settings::Inventory { programs: false, extensions: false, packages: false, tasks: false, startup: false, wsl: false, wifi: true, drivers: false };
+        s.secrets_only_encrypted = true;
+        let r = crate::testkit::run_job(
+            |o| {
+                save_inventory(&s, &kit, false, &lists, vec![], &o);
+                0
+            },
+            |_, _| {},
+        );
+        assert_eq!(fs::read_to_string(kit.join("inventory/installed-programs.csv")).unwrap(), "programs");
+        assert!(kit.join("inventory/tasks/new-task.xml").is_file());
+        assert!(!kit.join("inventory/tasks/old-task.xml").exists(), "the tasks list is rebuilt from scratch");
+        assert!(kit.join("inventory/other.txt").is_file());
+        assert!(r.text().contains("upd.wifi.enc"), "Wi-Fi passwords are not written to a disk that is not encrypted");
+        assert!(!kit.join("inventory/wifi").exists());
+    }
+
+    #[test]
+    fn collecting_nothing_runs_nothing() {
+        let sb = crate::testkit::Sandbox::new("collect");
+        let mut s = Settings::default();
+        s.inventory = crate::settings::Inventory { programs: false, extensions: false, packages: false, tasks: false, startup: false, wsl: false, wifi: false, drivers: false };
+        let dir = sb.tmp.join("lists");
+        let done = collect_inventory(&s, &[], &dir);
+        assert!(done.is_empty());
+        assert!(dir.join("system-layout.txt").is_file(), "the layout note is always written");
+        assert!(!dir.join("winget-export.json").exists());
+    }
+
+    #[test]
+    fn the_journal_and_the_logs_live_in_the_program_folder() {
+        let sb = crate::testkit::Sandbox::new("journal");
+        assert_eq!(last_journal_line(" update: "), None);
+        journal("update: first");
+        journal("restore: something");
+        journal("update: second");
+        assert_eq!(sb.journal().lines().count(), 3);
+        assert!(last_journal_line(" update: ").unwrap().ends_with("update: second"));
+        assert!(last_journal_line(" restore: ").unwrap().ends_with("restore: something"));
+        let log = log_file("update", true);
+        assert!(log.starts_with(&sb.app) && log.to_string_lossy().ends_with("_dry.log"));
+        assert!(!log_file("restore", false).to_string_lossy().ends_with("_dry.log"));
+        append_log(&log, &[]);
+        assert!(!log.exists(), "no errors, no log file");
+        append_log(&log, &["one".into(), "two".into()]);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+    }
+
+    // Old logs are removed together with old versions, new ones stay.
+    #[test]
+    fn old_logs_are_pruned() {
+        let sb = crate::testkit::Sandbox::new("prunelogs");
+        let kit = sb.tmp.join("kit");
+        fs::create_dir_all(&kit).unwrap();
+        let (old, new) = (sb.app.join("logs/update_old.log"), sb.app.join("logs/update_new.log"));
+        crate::testkit::put(&old, "old");
+        crate::testkit::put(&new, "new");
+        fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90 * 86400)).unwrap();
+        prune(&kit, 30);
+        assert!(!old.exists() && new.is_file());
+    }
+
+    // The list of installed programs is read from the registry (read only).
+    #[test]
+    fn installed_programs_list_has_a_header_and_four_columns() {
+        let s = installed_programs_csv();
+        assert!(s.starts_with("\u{feff}\"DisplayName\",\"DisplayVersion\",\"Publisher\",\"InstallLocation\"\r\n"));
+        for line in s.lines().skip(1) {
+            assert!(line.starts_with('"') && line.ends_with('"'), "{}", line);
+        }
     }
 }

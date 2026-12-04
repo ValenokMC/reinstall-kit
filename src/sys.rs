@@ -226,6 +226,8 @@ pub fn background_thread() {
 }
 
 /// Only one update at a time (the window and the scheduled run could collide). Keep the returned value alive.
+/// The lock belongs to THIS installation (the folder of the exe): another copy of the program elsewhere,
+/// for example a test copy, does not block the real one.
 pub struct Single(HANDLE);
 impl Drop for Single {
     fn drop(&mut self) {
@@ -234,9 +236,25 @@ impl Drop for Single {
         }
     }
 }
+
+/// Short stable name of a path (case and a `\?\` prefix do not matter), for names of locks and tasks.
+pub fn path_hash(p: &str) -> String {
+    let s = p.replace('/', "\\").to_lowercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.trim_end_matches('\\').bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+pub fn mutex_name_for(app_dir: &str) -> String {
+    format!("ReinstallKitUpdate-{}", path_hash(app_dir))
+}
 pub fn single_instance() -> Option<Single> {
+    let name = HSTRING::from(mutex_name_for(&crate::settings::app_dir().to_string_lossy()));
     unsafe {
-        let h = CreateMutexW(None, true, w!("ReinstallKitUpdate")).ok()?;
+        let h = CreateMutexW(None, true, &name).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(h);
             return None;
@@ -247,6 +265,17 @@ pub fn single_instance() -> Option<Single> {
 
 // ---- Other programs (winget, code, pip, npm, git, wsl, netsh, ...) ---------------
 pub fn find_in_path(prog: &str) -> Option<PathBuf> {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, Option<PathBuf>>>> = std::sync::Mutex::new(None);
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.as_ref().and_then(|m| m.get(prog).cloned())) {
+        return hit;
+    }
+    let found = search_path(prog);
+    if let Ok(mut c) = CACHE.lock() {
+        c.get_or_insert_with(Default::default).insert(prog.to_string(), found.clone());
+    }
+    found
+}
+fn search_path(prog: &str) -> Option<PathBuf> {
     if prog.contains('\\') {
         return Some(PathBuf::from(prog));
     }
@@ -346,7 +375,7 @@ pub fn user_tasks() -> Vec<(String, String)> {
             let Ok(t) = tasks.get_Item(&VARIANT::from(i)) else { continue };
             let name = t.Name().map(|b| b.to_string()).unwrap_or_default();
             let lname = name.to_lowercase();
-            if name.is_empty() || name == TASK_NAME || skip.iter().any(|s| lname.starts_with(s)) {
+            if name.is_empty() || lname.starts_with("reinstall kit") || skip.iter().any(|s| lname.starts_with(s)) {
                 continue;
             }
             let xml = t.Xml().map(|b| b.to_string()).unwrap_or_default();
@@ -382,12 +411,76 @@ pub fn task_register(name: &str, xml: &str) -> Result<(), String> {
             .map_err(|e| e.message().to_string())
     }
 }
-pub fn task_delete(name: &str) {
+fn task_delete_raw(name: &str) {
     unsafe {
         if let Ok(folder) = task_root() {
             let _ = folder.DeleteTask(&BSTR::from(name), 0);
         }
     }
+}
+/// Deletes a task by name. The old shared name `TASK_NAME` means "the task of this program": it removes this
+/// installation's own task (and the old shared task only if it points at this very exe), never another
+/// installation's.
+pub fn task_delete(name: &str) {
+    if name == TASK_NAME {
+        unschedule();
+    } else {
+        task_delete_raw(name);
+    }
+}
+
+/// XML definition of a task, if it exists.
+fn task_xml(name: &str) -> Option<String> {
+    unsafe {
+        let folder = task_root().ok()?;
+        let t = folder.GetTask(&BSTR::from(name)).ok()?;
+        t.Xml().ok().map(|b| b.to_string())
+    }
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// The program a task starts (first <Command>).
+pub fn task_command(xml: &str) -> String {
+    xml_unescape(tag(xml, "Command").trim()).trim_matches('"').to_string()
+}
+
+/// Both paths are the same program (case, slashes and the `\\?\` prefix do not matter).
+pub fn same_exe(a: &str, b: &str) -> bool {
+    let n = |s: &str| {
+        let s = s.trim().trim_matches('"').replace('/', "\\").to_lowercase();
+        s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
+    };
+    !a.trim().is_empty() && n(a) == n(b)
+}
+
+/// Name of the daily task of the program installed at `exe`: every installation has its own.
+pub fn task_name_for(exe: &str) -> String {
+    format!("{} [{}]", TASK_NAME, path_hash(exe))
+}
+pub fn task_name() -> String {
+    task_name_for(&std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// The old shared task "Reinstall Kit", when it exists AND starts this very exe.
+fn legacy_task_is_mine() -> bool {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    task_xml(TASK_NAME).map(|x| same_exe(&task_command(&x), &exe)).unwrap_or(false)
+}
+
+/// Removes this installation's daily task (and the old shared one if it is ours). Other installations' tasks stay.
+pub fn unschedule() {
+    task_delete_raw(&task_name());
+    if legacy_task_is_mine() {
+        task_delete_raw(TASK_NAME);
+    }
+}
+
+/// Some(enabled) when this installation has a daily task (its own, or the old shared one that points here).
+pub fn scheduled_state() -> Option<bool> {
+    task_state(&task_name()).or_else(|| if legacy_task_is_mine() { task_state(TASK_NAME) } else { None })
 }
 
 fn xml_escape(s: &str) -> String {
@@ -419,7 +512,12 @@ pub fn schedule_daily(time: &str) -> Result<(), String> {
         t = t,
         exe = xml_escape(&exe.to_string_lossy())
     );
-    task_register(TASK_NAME, &xml)
+    task_register(&task_name(), &xml)?;
+    // Migration: the old shared task is replaced by this installation's own, but only when it started this very exe.
+    if legacy_task_is_mine() {
+        task_delete_raw(TASK_NAME);
+    }
+    Ok(())
 }
 
 // ---- Notification ---------------------------------------------------------------
@@ -481,5 +579,48 @@ pub fn apply_glass(hwnd: isize) -> bool {
         let _ = DwmExtendFrameIntoClientArea(h, &m);
         let acrylic: i32 = 3;
         DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &acrylic as *const i32 as *const c_void, 4).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Findings 3 and 7: the lock and the task belong to one installation, not to every copy of the exe.
+    #[test]
+    fn lock_and_task_names_are_per_installation() {
+        let (a, b) = (r"C:\Users\me\AppData\Local\Programs\ReinstallKit", r"C:\rk-test\core\app");
+        assert_ne!(mutex_name_for(a), mutex_name_for(b));
+        assert_eq!(mutex_name_for(a), mutex_name_for(&a.to_uppercase()));
+        assert_eq!(mutex_name_for(a), mutex_name_for(&format!("{}\\", a)));
+        assert_eq!(path_hash(a), path_hash(&format!(r"\\?\{}", a)));
+        let (ta, tb) = (task_name_for(&format!(r"{}\ReinstallKit.exe", a)), task_name_for(&format!(r"{}\ReinstallKit.exe", b)));
+        assert_ne!(ta, tb);
+        assert!(ta.starts_with("Reinstall Kit ["), "{}", ta);
+        assert_ne!(ta, TASK_NAME);
+        assert_eq!(ta, task_name_for(&format!(r"{}\reinstallkit.exe", a.to_lowercase())));
+        assert!(mutex_name_for(a).starts_with("ReinstallKitUpdate-"));
+    }
+
+    // Finding 7: the old shared task is touched only when it starts THIS exe.
+    #[test]
+    fn old_task_is_recognized_only_by_its_exe() {
+        let xml = r#"<Task><Actions Context="Author"><Exec><Command>C:\Users\me &amp; co\AppData\Local\Programs\ReinstallKit\ReinstallKit.exe</Command><Arguments>--auto</Arguments></Exec></Actions></Task>"#;
+        let cmd = task_command(xml);
+        assert_eq!(cmd, r"C:\Users\me & co\AppData\Local\Programs\ReinstallKit\ReinstallKit.exe");
+        assert!(same_exe(&cmd, r"c:\users\me & co\appdata\local\programs\reinstallkit\reinstallkit.exe"));
+        assert!(same_exe(&format!("\"{}\"", cmd), &cmd));
+        assert!(!same_exe(&cmd, r"C:\rk-test\core\app\ReinstallKit.exe"));
+        assert!(!same_exe("", ""));
+        assert!(!same_exe(&task_command("<Task/>"), r"C:\x\ReinstallKit.exe"));
+    }
+
+    #[test]
+    fn program_lookup_is_cached_and_remembers_misses() {
+        assert!(find_in_path("cmd").is_some());
+        assert!(find_in_path("cmd").is_some());
+        assert!(find_in_path("rk-no-such-program-xyz").is_none());
+        assert!(find_in_path("rk-no-such-program-xyz").is_none());
+        assert!(!has_tool("rk-no-such-program-xyz"));
     }
 }

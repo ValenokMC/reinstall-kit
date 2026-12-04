@@ -1,12 +1,25 @@
 //! The copying engine: mirrors a folder into the kit, keeping previous versions of changed and
-//! deleted files. Nothing is ever deleted outright - whatever leaves the kit goes to "_versions".
-use std::collections::HashSet;
+//! deleted files. Whatever leaves the kit goes to "_versions"; the one exception is `purge_*`, which
+//! removes secrets that must not sit on an unencrypted disk (inside the kit only).
+//!
+//! A job has two steps: `plan_*` looks at both sides and lists what has to be done (nothing is
+//! written), `execute` does it. A new file is first copied to a temporary neighbour (`*.rk-part`);
+//! only when that succeeded does the old version move to "_versions" and the new one take its name,
+//! so an error or a stop never leaves the kit without a whole version of a file.
+use crate::out::Out;
+use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Instant, SystemTime};
 
 const REPARSE: u32 = 0x400;
+/// Temporary name of a file that is being copied.
+pub const PART: &str = ".rk-part";
+/// Files up to this size are copied by a pool of threads; bigger ones one at a time, with progress and cancel.
+const SMALL_MAX: u64 = 16 << 20;
 
 /// Lets paths be longer than 260 characters.
 pub fn long(p: &Path) -> PathBuf {
@@ -105,27 +118,109 @@ impl Filter {
         }
         false
     }
+    pub fn is_empty(&self) -> bool {
+        self.pats.is_empty()
+    }
     /// True when everything inside the folder is skipped, so there is no need to look into it.
     pub fn dir_excluded(&self, rel: &str) -> bool {
         self.excluded(&format!("{}/\u{1}", rel))
     }
 }
 
-#[derive(Default, Clone, Copy)]
+
+#[derive(Default, Clone, Copy, Debug)]
 pub struct Stats {
     pub copied: u64,
     pub bytes: u64,
     pub versioned: u64,
     pub errors: u64,
+    /// Leftover temporary files of an interrupted copy that were removed from the kit.
+    pub cleaned: u64,
+    /// The job was asked to stop and did not finish.
+    pub stopped: bool,
+}
+
+/// Progress, cancellation and tuning of one running job (shared by all its threads).
+pub struct Ctl {
+    out: Option<Out>,
+    stop: AtomicBool,
+    done: AtomicU64,
+    total: AtomicU64,
+    started: Instant,
+    last_ms: AtomicU64,
+    /// Threads for small files (1 = one by one).
+    pub threads: usize,
+    /// Worker threads lower their own priority (the scheduled run).
+    pub background: bool,
+    /// Files of this size or more are copied one by one, with progress and cancel.
+    pub big_from: u64,
+}
+
+impl Ctl {
+    pub fn new(out: Option<Out>, threads: usize) -> Ctl {
+        Ctl {
+            out,
+            stop: AtomicBool::new(false),
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            started: Instant::now(),
+            last_ms: AtomicU64::new(0),
+            threads: threads.clamp(1, 16),
+            background: false,
+            big_from: SMALL_MAX,
+        }
+    }
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.out.as_ref().map(|o| o.stopped()).unwrap_or(false)
+    }
+    #[cfg(test)]
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+    /// Adds to the planned volume of the whole job.
+    pub fn plan(&self, bytes: u64) {
+        self.total.fetch_add(bytes, Ordering::Relaxed);
+    }
+    pub fn add(&self, n: u64) {
+        self.done.fetch_add(n, Ordering::Relaxed);
+        self.report(false);
+    }
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+    /// Tells the window how far it is, at most about ten times a second.
+    pub fn report(&self, force: bool) {
+        let Some(out) = &self.out else { return };
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if force {
+            self.last_ms.store(now, Ordering::Relaxed);
+        } else if now < last + 100 || self.last_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        out.bytes(self.done(), self.total());
+    }
 }
 
 fn is_reparse(md: &fs::Metadata) -> bool {
     md.file_attributes() & REPARSE != 0
 }
 
-/// Lists files under `root` as (relative path with '/', full path, size, modified). Links and junctions are not followed.
-fn list(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<(String, PathBuf, u64, SystemTime)> {
+pub struct Entry {
+    pub rel: String,
+    pub path: PathBuf,
+    pub len: u64,
+    pub time: SystemTime,
+}
+
+/// Lists files under `root` (relative path with '/', full path, size, modified). Links and junctions are not followed.
+/// A folder or an entry that cannot be read goes to `errors`: the list is then incomplete.
+fn list(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<Entry> {
     let mut out = vec![];
+    let skip_all = filter.is_empty();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
         let rd = match fs::read_dir(&dir) {
@@ -135,31 +230,43 @@ fn list(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<(String, 
                 continue;
             }
         };
-        for ent in rd.flatten() {
-            let Ok(md) = ent.metadata() else { continue };
+        for ent in rd {
+            let ent = match ent {
+                Ok(e) => e,
+                Err(e) => {
+                    errors.push(format!("{}: {}", dir.display(), e));
+                    continue;
+                }
+            };
+            let md = match ent.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    errors.push(format!("{}: {}", ent.path().display(), e));
+                    continue;
+                }
+            };
             if is_reparse(&md) {
                 continue;
             }
             let name = ent.file_name().to_string_lossy().into_owned();
             let r = if rel.is_empty() { name } else { format!("{}/{}", rel, name) };
             if md.is_dir() {
-                if !filter.dir_excluded(&r) {
+                if skip_all || !filter.dir_excluded(&r) {
                     stack.push((ent.path(), r));
                 }
-            } else if !filter.excluded(&r) {
-                out.push((r, ent.path(), md.len(), md.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+            } else if skip_all || !filter.excluded(&r) {
+                out.push(Entry { rel: r, path: ent.path(), len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
             }
         }
     }
     out
 }
 
-fn same(len: u64, time: SystemTime, md: &fs::Metadata) -> bool {
-    if md.len() != len {
+fn same(len: u64, time: SystemTime, len2: u64, time2: SystemTime) -> bool {
+    if len != len2 {
         return false;
     }
-    let other = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let diff = match time.duration_since(other) {
+    let diff = match time.duration_since(time2) {
         Ok(d) => d,
         Err(e) => e.duration(),
     };
@@ -174,25 +281,14 @@ fn rel_path(base: &Path, rel: &str) -> PathBuf {
     p
 }
 
-/// Copies through a temporary name, so an interrupted copy never leaves a half-written file under the real name.
-fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
+fn part_name(dst: &Path) -> PathBuf {
     let mut tmp = dst.as_os_str().to_os_string();
-    tmp.push(".rk-part");
-    let tmp = PathBuf::from(tmp);
-    let _ = fs::remove_file(&tmp);
-    if let Err(e) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    clear_readonly(&tmp);
-    if dst.exists() {
-        clear_readonly(dst);
-        fs::remove_file(dst)?;
-    }
-    fs::rename(&tmp, dst)
+    tmp.push(PART);
+    PathBuf::from(tmp)
+}
+
+fn is_part(rel: &str) -> bool {
+    rel.len() >= PART.len() && rel.is_char_boundary(rel.len() - PART.len()) && rel[rel.len() - PART.len()..].eq_ignore_ascii_case(PART)
 }
 
 fn clear_readonly(p: &Path) {
@@ -206,148 +302,542 @@ fn clear_readonly(p: &Path) {
     }
 }
 
-fn move_to_versions(file: &Path, versions: &Path, rel: &str) -> std::io::Result<()> {
-    let target = rel_path(versions, rel);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if target.exists() {
-        clear_readonly(&target);
-        fs::remove_file(&target)?; // several runs in one day: the day keeps the latest previous version
-    }
-    clear_readonly(file);
-    fs::rename(file, &target)
+/// One file to copy.
+pub struct Task {
+    rel: String,
+    src: PathBuf,
+    target: PathBuf,
+    len: u64,
+    /// A file with this name is already there (the old version goes to "_versions" in a sync).
+    replaces: bool,
 }
 
-fn remove_empty_dirs(dir: &Path) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            if let Ok(md) = ent.metadata() {
-                if md.is_dir() && !is_reparse(&md) {
-                    remove_empty_dirs(&ent.path());
-                    let _ = fs::remove_dir(ent.path()); // fails (and that is fine) when not empty
-                }
-            }
+pub struct Plan {
+    dst: PathBuf,
+    versions: Option<PathBuf>,
+    tasks: Vec<Task>,
+    /// In the kit but no longer on the computer.
+    extras: Vec<Entry>,
+    /// Leftovers of interrupted copies inside the kit.
+    parts: Vec<PathBuf>,
+    /// Errors met while planning (they are already in the caller's list).
+    problems: u64,
+    refused: bool,
+}
+
+impl Plan {
+    fn new(dst: PathBuf, versions: Option<PathBuf>) -> Plan {
+        Plan { dst, versions, tasks: vec![], extras: vec![], parts: vec![], problems: 0, refused: false }
+    }
+    pub fn bytes(&self) -> u64 {
+        self.tasks.iter().map(|t| t.len).sum()
+    }
+}
+
+/// Windows paths compare without regard to case; the `\\?\` prefix and a trailing backslash are not part of the name.
+fn norm(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_string()
+}
+fn inside(child: &str, parent: &str) -> bool {
+    child == parent || child.strip_prefix(parent).map(|r| r.starts_with('\\')).unwrap_or(false)
+}
+
+/// Why `dst` must not be used as a mirror of `src` (None = fine).
+fn refusal(src: &Path, dst: &Path, versions: Option<&Path>, kit: Option<&Path>) -> Option<String> {
+    let (s, d) = (norm(src), norm(dst));
+    if let Some(k) = kit {
+        if norm(k) == d {
+            return Some(format!("{}: refused - the destination is the kit folder itself", dst.display()));
         }
     }
+    if let Some(v) = versions {
+        let v = norm(v);
+        if inside(&v, &d) || inside(&d, &v) {
+            return Some(format!("{}: refused - the destination overlaps the folder of old versions", dst.display()));
+        }
+    }
+    if inside(&d, &s) || inside(&s, &d) {
+        return Some(format!("{}: refused - the source and the destination lie one inside the other ({})", dst.display(), src.display()));
+    }
+    None
 }
 
-/// Makes `dst` a mirror of `src`. `only` (if not empty) limits it to these files from the top of `src`.
-pub fn sync_dir(src: &Path, dst: &Path, versions: &Path, exclude: &[String], only: &[String], dry: bool, errors: &mut Vec<String>) -> Stats {
+/// Looks at `src` and the kit folder `dst` and lists what is to be done to make `dst` a mirror of `src`.
+/// `only` (if not empty) limits the job to these files from the top of `src`. `kit` is the root of the kit (never mirrored into).
+/// Nothing is written.
+pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exclude: &[String], only: &[String], errors: &mut Vec<String>) -> Plan {
     let (src, dst, versions) = (long(src), long(dst), long(versions));
+    let mut plan = Plan::new(dst.clone(), Some(versions.clone()));
+    if let Some(why) = refusal(&src, &dst, Some(&versions), kit) {
+        errors.push(why);
+        plan.problems = 1;
+        plan.refused = true;
+        return plan;
+    }
     let filter = Filter::new(exclude);
-    let mut st = Stats::default();
     let before = errors.len();
 
-    let files: Vec<(String, PathBuf, u64, SystemTime)> = if only.is_empty() {
+    let files: Vec<Entry> = if only.is_empty() {
         list(&src, &filter, errors)
     } else {
-        only.iter()
-            .filter_map(|f| {
-                let p = src.join(f);
-                let md = fs::metadata(&p).ok()?;
-                if md.is_file() {
-                    Some((f.clone(), p, md.len(), md.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        let mut v = vec![];
+        for f in only {
+            let rel = f.trim().replace('\\', "/");
+            let rel = rel.trim_matches('/');
+            if rel.is_empty() || filter.excluded(rel) {
+                continue;
+            }
+            let p = rel_path(&src, rel);
+            match fs::metadata(&p) {
+                Ok(md) if md.is_file() => v.push(Entry { rel: rel.to_string(), path: p, len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) }),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // Cannot say whether the file is there: it must not be taken for deleted.
+                Err(e) => errors.push(format!("{}: {}", p.display(), e)),
+            }
+        }
+        v
     };
     // If the source could not be read completely, do not treat unseen files as deleted.
     let incomplete = errors.len() > before;
 
-    let mut keep: HashSet<String> = HashSet::with_capacity(files.len());
-    for (rel, path, len, time) in &files {
-        keep.insert(rel.to_lowercase());
-        let target = rel_path(&dst, rel);
-        let existing = fs::metadata(&target).ok();
-        if let Some(md) = &existing {
-            if md.is_file() && same(*len, *time, md) {
-                continue;
+    // The kit side is read once; files are compared with this map instead of asking the disk for each of them.
+    let mut dmap: HashMap<String, Entry> = HashMap::new();
+    let mut dst_failed = false;
+    if dst.is_dir() {
+        let mut derr = vec![];
+        for e in list(&dst, &Filter::new(&[]), &mut derr) {
+            if is_part(&e.rel) {
+                plan.parts.push(e.path);
+            } else {
+                dmap.insert(e.rel.to_lowercase(), e);
             }
         }
-        if dry {
-            st.copied += 1;
-            st.bytes += len;
-            if existing.is_some() {
-                st.versioned += 1;
-            }
-            continue;
-        }
-        if existing.is_some() {
-            match move_to_versions(&target, &versions, rel) {
-                Ok(()) => st.versioned += 1,
-                Err(e) => {
-                    errors.push(format!("{}: {}", target.display(), e));
-                    continue;
-                }
-            }
-        }
-        match copy_file(path, &target) {
-            Ok(()) => {
-                st.copied += 1;
-                st.bytes += len;
-            }
-            Err(e) => errors.push(format!("{}: {}", path.display(), e)),
+        if !derr.is_empty() {
+            dst_failed = true;
+            errors.extend(derr);
         }
     }
 
-    // What is in the kit but no longer on the computer goes to versions.
-    if dst.is_dir() && !incomplete {
-        let none = Filter::new(&[]);
-        let mut ignore = vec![];
-        for (rel, path, _, _) in list(&dst, &none, &mut ignore) {
-            if keep.contains(&rel.to_lowercase()) || rel.ends_with(".rk-part") {
-                continue;
-            }
-            if dry {
-                st.versioned += 1;
-                continue;
-            }
-            match move_to_versions(&path, &versions, &rel) {
-                Ok(()) => st.versioned += 1,
-                Err(e) => errors.push(format!("{}: {}", path.display(), e)),
-            }
+    for f in files {
+        if is_part(&f.rel) {
+            continue; // never a user's file worth saving; would clash with our own temporary names
         }
-        if !dry {
-            remove_empty_dirs(&dst);
+        let target = rel_path(&dst, &f.rel);
+        let (mut replaces, mut skip) = (false, false);
+        match dmap.remove(&f.rel.to_lowercase()) {
+            Some(d) => {
+                skip = same(f.len, f.time, d.len, d.time);
+                replaces = true;
+            }
+            None if dst_failed => {
+                if let Ok(md) = fs::metadata(&target) {
+                    if md.is_file() {
+                        replaces = true;
+                        skip = same(f.len, f.time, md.len(), md.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+                    }
+                }
+            }
+            None => {}
+        }
+        if !skip {
+            plan.tasks.push(Task { rel: f.rel, src: f.path, target, len: f.len, replaces });
         }
     }
-    st.errors = (errors.len() - before) as u64;
+    if !incomplete {
+        plan.extras = dmap.into_values().collect();
+        plan.extras.sort_by(|a, b| a.rel.cmp(&b.rel));
+    }
+    plan.problems = (errors.len() - before) as u64;
+    plan
+}
+
+/// Restore: lists what is to be copied from `src` (a kit folder) into `dst`. Never deletes.
+/// With `keep_newer`, a file that is newer on the computer is left alone.
+pub fn plan_restore(src: &Path, dst: &Path, keep_newer: bool, errors: &mut Vec<String>) -> Plan {
+    let (src, dst) = (long(src), long(dst));
+    let mut plan = Plan::new(dst.clone(), None);
+    let before = errors.len();
+    for f in list(&src, &Filter::new(&[]), errors) {
+        if is_part(&f.rel) {
+            continue; // a half-copied file of the kit is not a file of the user
+        }
+        let target = rel_path(&dst, &f.rel);
+        let mut replaces = false;
+        if let Ok(md) = fs::metadata(&target) {
+            let time = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if md.is_file() {
+                if same(f.len, f.time, md.len(), time) {
+                    continue;
+                }
+                replaces = true;
+            }
+            if keep_newer && time > f.time {
+                continue;
+            }
+        }
+        plan.tasks.push(Task { rel: f.rel, src: f.path, target, len: f.len, replaces });
+    }
+    plan.problems = (errors.len() - before) as u64;
+    plan
+}
+
+enum Outcome {
+    Done { versioned: bool },
+    Failed(String),
+    Stopped,
+}
+
+fn copy_small(src: &Path, tmp: &Path) -> io::Result<u64> {
+    match fs::copy(src, tmp) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(p) = tmp.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::copy(src, tmp)
+        }
+        r => r,
+    }
+}
+
+fn hresult_to_io(hr: i32, stopped: bool) -> io::Error {
+    if stopped {
+        return io::Error::new(io::ErrorKind::Interrupted, "stopped");
+    }
+    let code = hr as u32;
+    if code >> 16 == 0x8007 {
+        io::Error::from_raw_os_error((code & 0xffff) as i32)
+    } else {
+        io::Error::new(io::ErrorKind::Other, format!("error 0x{:08x}", code))
+    }
+}
+
+struct CbCtx<'a> {
+    ctl: &'a Ctl,
+    last: AtomicU64,
+}
+
+unsafe extern "system" fn progress_cb(msg: *const windows::Win32::Storage::FileSystem::COPYFILE2_MESSAGE, ctx: *const std::ffi::c_void) -> windows::Win32::Storage::FileSystem::COPYFILE2_MESSAGE_ACTION {
+    use windows::Win32::Storage::FileSystem::*;
+    let c = &*(ctx as *const CbCtx);
+    if (*msg).Type == COPYFILE2_CALLBACK_CHUNK_FINISHED {
+        let total = (*msg).Info.ChunkFinished.uliTotalBytesTransferred;
+        let prev = c.last.swap(total, Ordering::Relaxed);
+        c.ctl.add(total.saturating_sub(prev));
+    }
+    if c.ctl.stopped() {
+        COPYFILE2_PROGRESS_CANCEL
+    } else {
+        COPYFILE2_PROGRESS_CONTINUE
+    }
+}
+
+/// A big file: Windows' own CopyFile2 with a progress callback that can cancel the copy.
+fn copy_big(src: &Path, tmp: &Path, ctl: &Ctl) -> io::Result<u64> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Storage::FileSystem::*;
+    if let Some(p) = tmp.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let cb = CbCtx { ctl, last: AtomicU64::new(0) };
+    let mut cancel = BOOL(0);
+    let params = COPYFILE2_EXTENDED_PARAMETERS {
+        dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+        dwCopyFlags: 0,
+        pfCancel: &mut cancel,
+        pProgressRoutine: Some(progress_cb),
+        pvCallbackContext: &cb as *const CbCtx as *mut std::ffi::c_void,
+    };
+    let r = unsafe { CopyFile2(&HSTRING::from(src.as_os_str()), &HSTRING::from(tmp.as_os_str()), Some(&params)) };
+    match r {
+        Ok(()) => Ok(fs::metadata(tmp).map(|m| m.len()).unwrap_or(0)),
+        Err(e) => Err(hresult_to_io(e.code().0, ctl.stopped())),
+    }
+}
+
+/// Moves a file into the folder of old versions. If that name is taken (several changes in one day)
+/// the older one keeps its place and this one gets " (2)", " (3)"... Returns where it went.
+fn move_to_versions(file: &Path, versions: &Path, rel: &str) -> io::Result<PathBuf> {
+    let mut target = rel_path(versions, rel);
+    if target.symlink_metadata().is_ok() {
+        let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = target.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let mut n = 2;
+        loop {
+            let cand = target.with_file_name(format!("{} ({}){}", stem, n, ext));
+            if cand.symlink_metadata().is_err() {
+                target = cand;
+                break;
+            }
+            n += 1;
+        }
+    }
+    let mut attempt = fs::rename(file, &target);
+    if let Err(e) = &attempt {
+        if e.kind() == io::ErrorKind::NotFound {
+            if let Some(p) = target.parent() {
+                fs::create_dir_all(p)?;
+            }
+            attempt = fs::rename(file, &target);
+        } else if e.kind() == io::ErrorKind::PermissionDenied {
+            clear_readonly(file);
+            attempt = fs::rename(file, &target);
+        }
+    }
+    attempt.map(|_| target)
+}
+
+/// Puts `tmp` under the name `dst`, replacing what is there.
+fn rename_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(tmp, dst) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            clear_readonly(dst);
+            fs::rename(tmp, dst)
+        }
+        r => r,
+    }
+}
+
+fn process(t: &Task, versions: Option<&Path>, ctl: &Ctl) -> Outcome {
+    let tmp = part_name(&t.target);
+    let big = t.len >= ctl.big_from;
+    let copied = if big { copy_big(&t.src, &tmp, ctl) } else { copy_small(&t.src, &tmp) };
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&tmp);
+        return if e.kind() == io::ErrorKind::Interrupted { Outcome::Stopped } else { Outcome::Failed(format!("{}: {}", t.src.display(), e)) };
+    }
+    if !big {
+        ctl.add(t.len);
+    }
+    // The new version is whole: now the old one may step aside.
+    let mut moved = None;
+    let mut versioned = false;
+    if let (true, Some(v)) = (t.replaces, versions) {
+        match move_to_versions(&t.target, v, &t.rel) {
+            Ok(p) => {
+                moved = Some(p);
+                versioned = true;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Outcome::Failed(format!("{}: {}", t.target.display(), e));
+            }
+        }
+    }
+    if let Err(e) = rename_replace(&tmp, &t.target) {
+        if let Some(p) = moved {
+            let _ = fs::rename(&p, &t.target); // put the old version back
+        }
+        let _ = fs::remove_file(&tmp);
+        return Outcome::Failed(format!("{}: {}", t.target.display(), e));
+    }
+    Outcome::Done { versioned }
+}
+
+#[derive(Default)]
+struct Acc {
+    st: Stats,
+    errs: Vec<String>,
+    handled: usize,
+}
+
+fn run_tasks(tasks: &[&Task], versions: Option<&Path>, ctl: &Ctl, threads: usize) -> Acc {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut acc = Acc::default();
+        loop {
+            if ctl.stopped() {
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(t) = tasks.get(i) else { break };
+            match process(t, versions, ctl) {
+                Outcome::Done { versioned } => {
+                    acc.st.copied += 1;
+                    acc.st.bytes += t.len;
+                    acc.st.versioned += versioned as u64;
+                    acc.handled += 1;
+                }
+                Outcome::Failed(e) => {
+                    acc.errs.push(e);
+                    acc.handled += 1;
+                }
+                Outcome::Stopped => break,
+            }
+        }
+        acc
+    };
+    let n = threads.min(tasks.len());
+    if n <= 1 {
+        return work();
+    }
+    let mut total = Acc::default();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                s.spawn(|| {
+                    if ctl.background {
+                        crate::sys::background_thread();
+                    }
+                    work()
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(a) = h.join() {
+                total.st.copied += a.st.copied;
+                total.st.bytes += a.st.bytes;
+                total.st.versioned += a.st.versioned;
+                total.errs.extend(a.errs);
+                total.handled += a.handled;
+            }
+        }
+    });
+    total
+}
+
+/// Removes now-empty folders above a file that left, up to (not including) `stop`.
+fn prune_parents(path: &Path, stop: &Path) {
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        if p == stop || !p.starts_with(stop) || fs::remove_dir(p).is_err() {
+            break; // fails (and that is fine) when not empty
+        }
+        cur = p.parent();
+    }
+}
+
+/// Does what the plan says. With `dry` only counts.
+pub fn execute(plan: &Plan, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
+    let mut st = Stats { errors: plan.problems, ..Default::default() };
+    if plan.refused {
+        return st;
+    }
+    if dry {
+        st.copied = plan.tasks.len() as u64;
+        st.bytes = plan.bytes();
+        if plan.versions.is_some() {
+            st.versioned = plan.tasks.iter().filter(|t| t.replaces).count() as u64 + plan.extras.len() as u64;
+        }
+        return st;
+    }
+    let before = errors.len();
+    for p in &plan.parts {
+        clear_readonly(p);
+        match fs::remove_file(p) {
+            Ok(()) => st.cleaned += 1,
+            Err(e) => errors.push(format!("{}: {}", p.display(), e)),
+        }
+    }
+    let versions = plan.versions.as_deref();
+    let (small, big): (Vec<&Task>, Vec<&Task>) = plan.tasks.iter().partition(|t| t.len < ctl.big_from);
+    let mut handled = 0;
+    let mut add = |a: Acc, st: &mut Stats, errors: &mut Vec<String>| {
+        st.copied += a.st.copied;
+        st.bytes += a.st.bytes;
+        st.versioned += a.st.versioned;
+        errors.extend(a.errs);
+        handled += a.handled;
+    };
+    let a = run_tasks(&small, versions, ctl, ctl.threads);
+    add(a, &mut st, errors);
+    let a = run_tasks(&big, versions, ctl, 1);
+    add(a, &mut st, errors);
+
+    // What is in the kit but no longer on the computer goes to versions.
+    if let Some(v) = versions {
+        if !ctl.stopped() {
+            for e in &plan.extras {
+                match move_to_versions(&e.path, v, &e.rel) {
+                    Ok(_) => {
+                        st.versioned += 1;
+                        prune_parents(&e.path, &plan.dst);
+                    }
+                    Err(err) => errors.push(format!("{}: {}", e.path.display(), err)),
+                }
+            }
+            handled += plan.extras.len();
+        }
+    }
+    st.stopped = handled < plan.tasks.len() + if versions.is_some() { plan.extras.len() } else { 0 };
+    st.errors += (errors.len() - before) as u64;
     st
 }
 
-/// Restore: copies `src` into `dst`. Never deletes. With `keep_newer`, a file that is newer on the computer is left alone.
-pub fn copy_dir(src: &Path, dst: &Path, keep_newer: bool, dry: bool, errors: &mut Vec<String>) -> Stats {
-    let (src, dst) = (long(src), long(dst));
-    let mut st = Stats::default();
-    let before = errors.len();
-    for (rel, path, len, time) in list(&src, &Filter::new(&[]), errors) {
-        let target = rel_path(&dst, &rel);
-        if let Ok(md) = fs::metadata(&target) {
-            if md.is_file() && same(len, time, &md) {
-                continue;
+/// Plan and execute in one go.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn sync_dir(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exclude: &[String], only: &[String], dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
+    let plan = plan_sync(src, dst, versions, kit, exclude, only, errors);
+    ctl.plan(plan.bytes());
+    execute(&plan, dry, ctl, errors)
+}
+
+/// Restore: copies `src` into `dst`. Never deletes.
+#[cfg(test)]
+pub fn copy_dir(src: &Path, dst: &Path, keep_newer: bool, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
+    let plan = plan_restore(src, dst, keep_newer, errors);
+    ctl.plan(plan.bytes());
+    execute(&plan, dry, ctl, errors)
+}
+
+/// Removes a folder of the kit completely (secrets that must not stay on an unencrypted disk).
+/// Returns how many files were in it. The only place where files are really deleted.
+pub fn purge_dir(dir: &Path) -> io::Result<u64> {
+    let dir = long(dir);
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let mut ignore = vec![];
+    let n = list(&dir, &Filter::new(&[]), &mut ignore).len() as u64;
+    fs::remove_dir_all(&dir)?;
+    Ok(n)
+}
+
+/// Removes the files of a kit folder that match the patterns. Returns (how many, errors).
+pub fn purge_matching(dir: &Path, patterns: &[String]) -> (u64, Vec<String>) {
+    let dir = long(dir);
+    let mut errs = vec![];
+    let mut n = 0;
+    if patterns.is_empty() || !dir.is_dir() {
+        return (0, errs);
+    }
+    let f = Filter::new(patterns);
+    let mut ignore = vec![];
+    for e in list(&dir, &Filter::new(&[]), &mut ignore) {
+        if f.excluded(&e.rel) {
+            clear_readonly(&e.path);
+            match fs::remove_file(&e.path) {
+                Ok(()) => {
+                    n += 1;
+                    prune_parents(&e.path, &dir);
+                }
+                Err(err) => errs.push(format!("{}: {}", e.path.display(), err)),
             }
-            if keep_newer && md.modified().map(|m| m > time).unwrap_or(false) {
-                continue;
-            }
-        }
-        if dry {
-            st.copied += 1;
-            st.bytes += len;
-            continue;
-        }
-        match copy_file(&path, &target) {
-            Ok(()) => {
-                st.copied += 1;
-                st.bytes += len;
-            }
-            Err(e) => errors.push(format!("{}: {}", target.display(), e)),
         }
     }
-    st.errors = (errors.len() - before) as u64;
-    st
+    (n, errs)
+}
+
+/// Leftover `*.rk-part` files under `dir` (names only, nothing is opened).
+pub fn find_parts(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut stack = vec![long(dir)];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if is_part(&e.file_name().to_string_lossy()) {
+                out.push(e.path());
+            }
+        }
+    }
+    out
 }
 
 /// Folder size with a time limit, so a huge folder never stalls the scan. Returns (bytes, cut short).
@@ -377,6 +867,7 @@ pub fn measure(path: &Path, limit_ms: u128) -> (u64, bool) {
     (bytes, false)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,41 +892,376 @@ mod tests {
         assert!(x.excluded("globalStorage/a/b/cache/z"));
         assert!(!x.dir_excluded("src"));
     }
+
+    // ---- helpers ----
+    fn base(name: &str) -> PathBuf {
+        let b = std::env::temp_dir().join(format!("rk-t-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&b);
+        fs::create_dir_all(&b).unwrap();
+        b
+    }
+    fn ctl(threads: usize) -> Ctl {
+        Ctl::new(None, threads)
+    }
+    fn put(p: &Path, text: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn sync(src: &Path, dst: &Path, ver: &Path, ex: &[String], only: &[String], dry: bool, c: &Ctl, errs: &mut Vec<String>) -> Stats {
+        sync_dir(src, dst, ver, None, ex, only, dry, c, errs)
+    }
+    /// All files under `dir` as (relative path, content).
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut e = vec![];
+        let mut v: Vec<_> = list(&long(dir), &Filter::new(&[]), &mut e).into_iter().map(|f| (f.rel.clone(), fs::read(&f.path).unwrap())).collect();
+        v.sort();
+        v
+    }
+
     #[test]
     fn mirror_and_versions() {
-        let base = std::env::temp_dir().join(format!("rk-test-{}", std::process::id()));
-        let (src, dst, ver) = (base.join("src"), base.join("dst"), base.join("ver"));
-        fs::create_dir_all(src.join("sub")).unwrap();
-        fs::create_dir_all(src.join("node_modules")).unwrap();
-        fs::write(src.join("a.txt"), "one").unwrap();
-        fs::write(src.join("sub/b.txt"), "b").unwrap();
-        fs::write(src.join("gone.txt"), "x").unwrap();
-        fs::write(src.join("node_modules/junk.js"), "x").unwrap();
+        let b = base("mirror");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("a.txt"), "one");
+        put(&src.join("sub/b.txt"), "b");
+        put(&src.join("gone.txt"), "x");
+        put(&src.join("node_modules/junk.js"), "x");
         let ex = vec!["node_modules/**".to_string()];
+        let c = ctl(1);
         let mut errs = vec![];
-        let s = sync_dir(&src, &dst, &ver, &ex, &[], false, &mut errs);
+        let s = sync(&src, &dst, &ver, &ex, &[], false, &c, &mut errs);
         assert_eq!((s.copied, s.versioned, s.errors), (3, 0, 0));
         assert!(!dst.join("node_modules").exists());
         // nothing changed -> nothing copied
-        let s = sync_dir(&src, &dst, &ver, &ex, &[], false, &mut errs);
+        let s = sync(&src, &dst, &ver, &ex, &[], false, &c, &mut errs);
         assert_eq!((s.copied, s.versioned), (0, 0));
         // change one, delete one
-        fs::write(src.join("a.txt"), "two!").unwrap();
+        put(&src.join("a.txt"), "two!");
         fs::remove_file(src.join("gone.txt")).unwrap();
-        let s = sync_dir(&src, &dst, &ver, &ex, &[], true, &mut errs);
+        let s = sync(&src, &dst, &ver, &ex, &[], true, &c, &mut errs);
         assert_eq!((s.copied, s.versioned), (1, 2)); // dry run only counts
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "one");
-        let s = sync_dir(&src, &dst, &ver, &ex, &[], false, &mut errs);
+        let s = sync(&src, &dst, &ver, &ex, &[], false, &c, &mut errs);
         assert_eq!((s.copied, s.versioned), (1, 2));
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "two!");
         assert_eq!(fs::read_to_string(ver.join("a.txt")).unwrap(), "one");
         assert!(ver.join("gone.txt").exists() && !dst.join("gone.txt").exists());
         // restore never overwrites a newer file when asked not to
         fs::remove_file(src.join("sub/b.txt")).unwrap();
-        let s = copy_dir(&dst, &src, true, false, &mut errs);
+        let s = copy_dir(&dst, &src, true, false, &c, &mut errs);
         assert_eq!(s.copied, 1);
         assert!(src.join("sub/b.txt").exists());
+        assert!(errs.is_empty(), "{:?}", errs);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 1: a copy that fails must leave the kit with the whole old version, and nothing in "versions".
+    #[test]
+    fn failed_copy_keeps_the_old_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let b = base("fail");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("big.bin"), "version one");
+        let c = ctl(1);
+        let mut errs = vec![];
+        sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
+        // the file changes, and a program holds it exclusively: copying it fails
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        put(&src.join("big.bin"), "version two, longer");
+        {
+            let _hold = fs::OpenOptions::new().read(true).share_mode(0).open(src.join("big.bin")).unwrap();
+            let s = sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
+            assert_eq!((s.copied, s.versioned, s.errors), (0, 0, 1), "{:?}", errs);
+        }
+        assert_eq!(fs::read_to_string(dst.join("big.bin")).unwrap(), "version one");
+        assert!(!ver.join("big.bin").exists());
+        assert!(!dst.join("big.bin.rk-part").exists());
+        // the next run goes through, and only now the old version steps aside
+        let s = sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        assert_eq!((s.copied, s.versioned, s.errors), (1, 1, 0));
+        assert_eq!(fs::read_to_string(dst.join("big.bin")).unwrap(), "version two, longer");
+        assert_eq!(fs::read_to_string(ver.join("big.bin")).unwrap(), "version one");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 1 (stop): a big copy that is cancelled halfway leaves the old version and no leftovers.
+    #[test]
+    fn stopped_big_copy_keeps_the_old_version() {
+        let b = base("stop");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("big.bin"), "old");
+        let mut c = ctl(1);
+        c.big_from = 1; // everything counts as big: copied with CopyFile2
+        sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(src.join("big.bin"), vec![7u8; 6 << 20]).unwrap();
+        let mut errs = vec![];
+        let plan = plan_sync(&src, &dst, &ver, None, &[], &[], &mut errs);
+        assert_eq!(plan.tasks.len(), 1);
+        c.request_stop(); // the window's Stop button, pressed while the file is being copied
+        let o = process(&plan.tasks[0], plan.versions.as_deref(), &c);
+        assert!(matches!(o, Outcome::Stopped));
+        assert_eq!(fs::read_to_string(dst.join("big.bin")).unwrap(), "old");
+        assert!(!dst.join("big.bin.rk-part").exists());
+        assert!(!ver.join("big.bin").exists());
+        // execute() with a stop requested does nothing and says it was stopped
+        let st = execute(&plan, false, &c, &mut errs);
+        assert!(st.stopped && st.copied == 0 && st.errors == 0);
+        // after a stop the next run finishes the job
+        let c2 = ctl(1);
+        let st = sync(&src, &dst, &ver, &[], &[], false, &c2, &mut errs);
+        assert_eq!((st.copied, st.versioned), (1, 1));
+        assert_eq!(fs::metadata(dst.join("big.bin")).unwrap().len(), 6 << 20);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // CopyFile2 for big files: same bytes, same time (so the next run copies nothing), progress reaches the total.
+    #[test]
+    fn big_copy_reports_progress_and_keeps_time() {
+        let b = base("big");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        fs::create_dir_all(&src).unwrap();
+        let data: Vec<u8> = (0..(5u32 << 20)).map(|i| (i % 251) as u8).collect();
+        fs::write(src.join("big.bin"), &data).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut c = Ctl::new(Some(Out::new(tx, None)), 2);
+        c.big_from = 1 << 20;
+        let s = sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        assert_eq!((s.copied, s.errors), (1, 0));
+        assert_eq!(fs::read(dst.join("big.bin")).unwrap(), data);
+        assert_eq!((c.done(), c.total()), (data.len() as u64, data.len() as u64));
+        c.report(true);
+        let last = rx.try_iter().filter_map(|m| if let crate::out::Msg::Bytes(d, t) = m { Some((d, t)) } else { None }).last();
+        assert_eq!(last, Some((data.len() as u64, data.len() as u64)));
+        let s = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut vec![]);
+        assert_eq!(s.copied, 0, "the copy must keep the modification time");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 2: leftovers of an interrupted copy are removed from the kit, never copied back, and found by find_parts.
+    #[test]
+    fn leftover_parts_are_cleaned_and_never_restored() {
+        let b = base("parts");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("a.txt"), "a");
+        put(&dst.join("a.txt.rk-part"), "half");
+        put(&dst.join("sub/old.bin.rk-part"), "half");
+        assert_eq!(find_parts(&dst).len(), 2);
+        let c = ctl(1);
+        let s = sync(&src, &dst, &ver, &[], &[], true, &c, &mut vec![]);
+        assert_eq!(s.cleaned, 0); // a dry run removes nothing
+        assert!(dst.join("a.txt.rk-part").exists());
+        let s = sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        assert_eq!((s.cleaned, s.errors), (2, 0));
+        assert!(find_parts(&dst).is_empty());
+        assert!(!ver.exists() || tree(&ver).is_empty(), "leftovers are not 'old versions'");
+        // restore: a half-copied file in the kit is not a file of the user
+        put(&dst.join("z.rk-part"), "half");
+        let target = b.join("user");
+        let mut errs = vec![];
+        let plan = plan_restore(&dst, &target, true, &mut errs);
+        assert_eq!(plan.tasks.len(), 1);
+        let st = execute(&plan, false, &c, &mut errs);
+        assert_eq!(st.copied, 1);
+        assert!(target.join("a.txt").exists() && !target.join("z.rk-part").exists());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 4: the destination may never be the kit itself, the folder of versions, or lie inside the source.
+    #[test]
+    fn refuses_a_destination_that_would_wreck_the_kit() {
+        let b = base("refuse");
+        let (src, kit) = (b.join("src"), b.join("kit"));
+        put(&src.join("a.txt"), "a");
+        put(&kit.join("_kit/ReinstallKit.exe"), "exe");
+        put(&kit.join(".reinstallkit-disk"), "marker");
+        let ver = kit.join("_versions/2026-01-01");
+        let c = ctl(1);
+        let mut errs = vec![];
+        let plan = plan_sync(&src, &kit, &ver, Some(&kit), &[], &[], &mut errs);
+        assert!(plan.refused && errs.len() == 1);
+        let st = execute(&plan, false, &c, &mut errs);
+        assert_eq!(st.copied + st.versioned, 0);
+        assert!(kit.join(".reinstallkit-disk").exists() && kit.join("_kit/ReinstallKit.exe").exists());
+        // a folder that contains the versions
+        let mut errs = vec![];
+        assert!(plan_sync(&src, &kit.join("files"), &kit.join("files/x"), Some(&kit), &[], &[], &mut errs).refused);
+        // the destination inside the source, and the other way round
+        let mut errs = vec![];
+        assert!(plan_sync(&src, &src.join("copy"), &b.join("v"), None, &[], &[], &mut errs).refused);
+        assert!(plan_sync(&src.join("deep"), &src, &b.join("v"), None, &[], &[], &mut errs).refused);
+        // a sound destination is fine, and paths compare without regard to case or a trailing slash
+        let mut errs = vec![];
+        assert!(!plan_sync(&src, &kit.join("files").join("x"), &kit.join("_versions").join("d").join("x"), Some(&kit), &[], &[], &mut errs).refused);
+        let upper = PathBuf::from(kit.to_string_lossy().to_uppercase() + "\\");
+        assert!(refusal(&src, &upper, None, Some(&kit)).is_some());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 5: "exclude" applies to a list of files too.
+    #[test]
+    fn exclude_applies_to_a_list_of_files() {
+        let b = base("only");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("secret.txt"), "s");
+        put(&src.join("plain.txt"), "p");
+        put(&src.join("sub/also.txt"), "a");
+        let only = vec!["secret.txt".to_string(), "plain.txt".to_string(), "sub\\also.txt".to_string()];
+        let ex = vec!["secret.txt".to_string()];
+        let s = sync(&src, &dst, &ver, &ex, &only, false, &ctl(1), &mut vec![]);
+        assert_eq!(s.copied, 2);
+        assert!(!dst.join("secret.txt").exists() && dst.join("plain.txt").exists());
+        // Finding 11 (backslashes in "files"): the file is not copied and sent to versions in turn on every run
+        let s = sync(&src, &dst, &ver, &ex, &only, false, &ctl(1), &mut vec![]);
+        assert_eq!((s.copied, s.versioned), (0, 0));
+        assert!(dst.join("sub/also.txt").exists());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 5: secrets on an unencrypted disk are removed from the kit and from the old versions - only those.
+    #[test]
+    fn purge_removes_only_the_secret_paths() {
+        let b = base("purge");
+        put(&b.join("kit/secrets/ssh/id"), "k");
+        put(&b.join("kit/secrets/ssh/sub/id2"), "k");
+        put(&b.join("kit/files/app/token.json"), "t");
+        put(&b.join("kit/files/app/config/token2.json"), "t");
+        put(&b.join("kit/files/app/settings.json"), "ok");
+        assert_eq!(purge_dir(&b.join("kit/secrets/ssh")).unwrap(), 2);
+        assert!(!b.join("kit/secrets/ssh").exists());
+        assert_eq!(purge_dir(&b.join("kit/secrets/never-there")).unwrap(), 0);
+        let (n, errs) = purge_matching(&b.join("kit/files/app"), &["token*.json".to_string()]);
+        assert_eq!((n, errs.len()), (2, 0));
+        assert!(b.join("kit/files/app/settings.json").exists());
+        assert!(!b.join("kit/files/app/config").exists(), "the emptied folder goes too");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 9: a file whose state cannot be read is not "deleted": its old copy stays where it is.
+    #[test]
+    fn unreadable_source_entry_makes_the_list_incomplete() {
+        let b = base("incomplete");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("a.txt"), "a");
+        put(&dst.join("a.txt"), "a");
+        put(&dst.join("elsewhere.txt"), "x"); // not on the list below: would be taken for deleted
+        // "*" is not a valid file name: asking about it is an error, not "no such file"
+        let only = vec!["a.txt".to_string(), "bad*name.txt".to_string()];
+        let mut errs = vec![];
+        let s = sync_dir(&src, &dst, &ver, None, &[], &only, false, &ctl(1), &mut errs);
+        assert_eq!(errs.len(), 1, "{:?}", errs);
+        assert_eq!(s.errors, 1);
+        assert!(dst.join("elsewhere.txt").exists(), "nothing is versioned while the list is incomplete");
+        assert!(!ver.exists() || tree(&ver).is_empty());
+        // a file that is simply absent is not an error, and its old copy does go to versions
+        let mut errs = vec![];
+        let s = sync_dir(&src, &dst, &ver, None, &[], &["a.txt".to_string(), "missing.txt".to_string()], false, &ctl(1), &mut errs);
         assert!(errs.is_empty());
-        let _ = fs::remove_dir_all(&base);
+        assert_eq!(s.versioned, 1);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 10: several changes in one day keep every earlier version.
+    #[test]
+    fn same_day_versions_are_all_kept() {
+        let b = base("days");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        let c = ctl(1);
+        for text in ["v1", "v22", "v333", "v4444"] {
+            put(&src.join("one.txt"), text);
+            sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        }
+        assert_eq!(fs::read_to_string(dst.join("one.txt")).unwrap(), "v4444");
+        let mut seen: Vec<String> = tree(&ver).into_iter().map(|(n, d)| format!("{}={}", n, String::from_utf8(d).unwrap())).collect();
+        seen.sort();
+        assert_eq!(seen, ["one (2).txt=v22", "one (3).txt=v333", "one.txt=v1"]);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Finding 14: the read-only attribute goes into the kit and comes back; a changed read-only file can be replaced.
+    #[test]
+    fn read_only_attribute_survives_the_round_trip() {
+        let b = base("ro");
+        let (src, dst, ver, user) = (b.join("src"), b.join("dst"), b.join("ver"), b.join("user"));
+        put(&src.join("ro.txt"), "one");
+        let mut perm = fs::metadata(src.join("ro.txt")).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(src.join("ro.txt"), perm).unwrap();
+        let c = ctl(1);
+        sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        assert!(fs::metadata(dst.join("ro.txt")).unwrap().permissions().readonly());
+        // restore brings the attribute back
+        let mut errs = vec![];
+        let plan = plan_restore(&dst, &user, false, &mut errs);
+        assert_eq!(execute(&plan, false, &c, &mut errs).copied, 1);
+        assert!(fs::metadata(user.join("ro.txt")).unwrap().permissions().readonly());
+        // it changes (read-only is lifted for a moment), and the kit replaces its read-only copy
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        for p in [src.join("ro.txt")] {
+            let mut perm = fs::metadata(&p).unwrap().permissions();
+            perm.set_readonly(false);
+            fs::set_permissions(&p, perm).unwrap();
+        }
+        fs::write(src.join("ro.txt"), "two!").unwrap();
+        let s = sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
+        assert_eq!((s.copied, s.versioned, s.errors), (1, 1, 0), "{:?}", errs);
+        assert_eq!(fs::read_to_string(dst.join("ro.txt")).unwrap(), "two!");
+        // restore: a read-only file on the computer is replaced by the kit's newer version, and the new file is not read-only
+        let plan = plan_restore(&dst, &user, false, &mut errs);
+        let st = execute(&plan, false, &c, &mut errs);
+        assert_eq!((st.copied, st.errors), (1, 0), "{:?}", errs);
+        assert_eq!(fs::read_to_string(user.join("ro.txt")).unwrap(), "two!");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // Speed: the pool of threads gives exactly what one thread gives.
+    #[test]
+    fn parallel_copy_equals_sequential() {
+        let b = base("par");
+        let src = b.join("src");
+        for i in 0..400 {
+            put(&src.join(format!("d{}/e{}/f{}.txt", i % 7, i % 3, i)), &format!("content {} {}", i, "x".repeat(i % 50)));
+        }
+        fs::write(src.join("mid.bin"), vec![1u8; 3 << 20]).unwrap();
+        fs::write(src.join("empty.txt"), b"").unwrap();
+        let (d1, d2) = (b.join("d1"), b.join("d2"));
+        let s1 = sync(&src, &d1, &b.join("v1"), &[], &[], false, &ctl(1), &mut vec![]);
+        let mut c8 = ctl(8);
+        c8.big_from = 1 << 20; // the 3 MB file goes the CopyFile2 way here
+        let mut errs = vec![];
+        let s2 = sync(&src, &d2, &b.join("v2"), &[], &[], false, &c8, &mut errs);
+        assert!(errs.is_empty(), "{:?}", errs);
+        assert_eq!((s1.copied, s1.bytes, s1.errors), (s2.copied, s2.bytes, s2.errors));
+        assert_eq!(s2.copied, 402);
+        assert_eq!(tree(&d1), tree(&d2));
+        assert_eq!(tree(&d2), tree(&src));
+        // change a third of the files, delete some: both give the same result again
+        for i in (0..400).step_by(3) {
+            put(&src.join(format!("d{}/e{}/f{}.txt", i % 7, i % 3, i)), &format!("changed {}", i));
+        }
+        fs::remove_dir_all(src.join("d2")).unwrap();
+        let s1 = sync(&src, &d1, &b.join("v1"), &[], &[], false, &ctl(1), &mut vec![]);
+        let s2 = sync(&src, &d2, &b.join("v2"), &[], &[], false, &ctl(8), &mut vec![]);
+        assert_eq!((s1.copied, s1.versioned), (s2.copied, s2.versioned));
+        assert_eq!(tree(&d1), tree(&d2));
+        assert_eq!(tree(&d2), tree(&src));
+        assert_eq!(tree(&b.join("v1")), tree(&b.join("v2")));
+        // nothing changed: nothing to do, in either mode
+        assert_eq!(sync(&src, &d2, &b.join("v2"), &[], &[], false, &ctl(8), &mut vec![]).copied, 0);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn dry_run_counts_like_the_real_run() {
+        let b = base("dry");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("a.txt"), "a");
+        put(&dst.join("old.txt"), "o");
+        put(&dst.join("a.txt"), "different");
+        let dry = sync(&src, &dst, &ver, &[], &[], true, &ctl(4), &mut vec![]);
+        assert!(!ver.exists());
+        let real = sync(&src, &dst, &ver, &[], &[], false, &ctl(4), &mut vec![]);
+        assert_eq!((dry.copied, dry.bytes, dry.versioned), (real.copied, real.bytes, real.versioned));
+        let _ = fs::remove_dir_all(&b);
     }
 }

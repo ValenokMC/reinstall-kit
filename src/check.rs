@@ -2,7 +2,7 @@
 use crate::disk::{self, Place};
 use crate::lang::fmt_size;
 use crate::out::{Msg, Out};
-use crate::settings::{item_title, settings_path, Settings, KIT_FOLDER};
+use crate::settings::{item_title, settings_path, Item, Settings, KIT_FOLDER};
 use crate::update::last_journal_line;
 use crate::{sys, tr};
 use chrono::{DateTime, Local};
@@ -15,11 +15,20 @@ pub fn run(out: Out) -> i32 {
 }
 
 fn run_inner(out: &Out) -> i32 {
-    let Some(s) = Settings::load(&settings_path()) else {
-        out.line(tr!("upd.notconfigured"));
-        return 2;
+    let s = match Settings::load_checked(&settings_path()) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            out.line(tr!("upd.notconfigured"));
+            return 2;
+        }
+        // A broken file is not the same as no file: say where the mistake is.
+        Err(e) => {
+            out.line(tr!("upd.badsettings", e));
+            return 2;
+        }
     };
-    let items = s.active_items();
+    let cfg_bad = s.validate();
+    let items: Vec<&Item> = s.items.iter().enumerate().filter(|(i, m)| m.enabled && !cfg_bad.iter().any(|(b, _)| b == i)).map(|(_, m)| m).collect();
     let dests = s.dests();
     if dests.is_empty() {
         out.line(tr!("upd.notconfigured"));
@@ -41,7 +50,11 @@ fn run_inner(out: &Out) -> i32 {
     let mut step = 0;
 
     out.line(tr!("chk.h.kit"));
+    for (_, msg) in &cfg_bad {
+        bad!(msg.clone());
+    }
     let mut secrets_saved = false;
+    let mut connected = 0;
     for configured in &dests {
         step += 1;
         out.progress(step, steps, configured);
@@ -62,6 +75,7 @@ fn run_inner(out: &Out) -> i32 {
             }
         };
         let d = &found;
+        connected += 1;
         let kit = Path::new(d).join(KIT_FOLDER);
         let enc = sys::is_encrypted(d);
         let st = kit.join("_updated.txt");
@@ -92,6 +106,10 @@ fn run_inner(out: &Out) -> i32 {
         } else {
             bad!(tr!("chk.dest.missing", d, missing.join(", ")));
         }
+        let parts = crate::sync::find_parts(&kit);
+        if !parts.is_empty() {
+            bad!(tr!("chk.dest.parts", d, parts.len()));
+        }
         if !kit.join("_kit").join("ReinstallKit.exe").exists() {
             bad!(tr!("chk.dest.noapp", d));
         }
@@ -100,7 +118,9 @@ fn run_inner(out: &Out) -> i32 {
                 good(tr!("chk.enc.yes", d));
                 secrets_saved = true;
             } else if only_enc {
-                let leak: Vec<String> = secrets.iter().filter(|m| kit.join(&m.dest).exists()).map(|m| item_title(m)).collect();
+                // also in the old versions: they stay on this disk for weeks
+                let days: Vec<std::path::PathBuf> = std::fs::read_dir(kit.join("_versions")).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+                let leak: Vec<String> = secrets.iter().filter(|m| kit.join(&m.dest).exists() || days.iter().any(|day| day.join(&m.dest).exists())).map(|m| item_title(m)).collect();
                 if leak.is_empty() {
                     good(tr!("chk.enc.clean", d));
                 } else {
@@ -125,6 +145,10 @@ fn run_inner(out: &Out) -> i32 {
             note(tr!("chk.versions", rd.flatten().count()));
         }
     }
+    if connected == 0 {
+        // Nothing was checked: that is not "all in order".
+        bad!(tr!("chk.nowhere"));
+    }
     if !secrets.is_empty() && !secrets_saved {
         bad!(tr!("chk.enc.nowhere"));
     }
@@ -135,7 +159,7 @@ fn run_inner(out: &Out) -> i32 {
     out.progress(step, steps, &tr!("chk.h.auto"));
     if !s.schedule.enabled {
         note(tr!("chk.task.off"));
-    } else if sys::task_state(sys::TASK_NAME) == Some(true) {
+    } else if sys::scheduled_state() == Some(true) {
         good(tr!("chk.task.on", s.schedule.time));
     } else {
         bad!(tr!("chk.task.none"));

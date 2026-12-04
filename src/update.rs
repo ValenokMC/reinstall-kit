@@ -6,7 +6,7 @@ use crate::lang::fmt_size;
 use crate::out::{Msg, Out};
 use crate::scan::EDITOR_CLIS;
 use crate::settings::{app_dir, item_title, Item, Settings, KIT_FOLDER};
-use crate::sync::{sync_dir, Stats};
+use crate::sync::{execute, plan_sync, Ctl, Stats};
 use crate::{sys, tr};
 use chrono::Local;
 use std::fs;
@@ -105,109 +105,207 @@ fn age_days(p: &Path) -> Option<f64> {
     Some(m.elapsed().ok()?.as_secs_f64() / 86400.0)
 }
 
-/// Lists and system things, written into <kit>\inventory.
-fn save_inventory(s: &Settings, items: &[&Item], kit: &Path, enc: bool, out: &Out) {
-    let dir = kit.join("inventory");
-    let _ = fs::create_dir_all(&dir);
+fn git_row(r: &str) -> String {
+    let g = |args: &[&str]| sys::run("git", &[&["-C", r], args].concat()).map(|(_, o)| o.trim().to_string()).unwrap_or_default();
+    // one call gives the branch and the uncommitted changes
+    let status = g(&["status", "--porcelain=v2", "--branch"]);
+    let branch = status.lines().find_map(|l| l.strip_prefix("# branch.head ")).unwrap_or("").trim().replace("(detached)", "HEAD");
+    let dirty = status.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
+    format!("{},{},{},{},{}\r\n", csv(r), csv(&branch), csv(&g(&["log", "-1", "--format=%h %ci %s"])), dirty, csv(&g(&["remote", "get-url", "origin"])))
+}
+
+/// `npm ls -g` costs a second even when there is nothing to list; ask only where global packages can be.
+fn npm_may_have_globals() -> bool {
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    Path::new(&appdata).join("npm").is_dir()
+        || std::env::var_os("NPM_CONFIG_PREFIX").is_some()
+        || std::env::var("USERPROFILE").map(|u| Path::new(&u).join(".npmrc").exists()).unwrap_or(false)
+}
+
+/// Lists and system things, collected once into `dir` (a temporary folder) and then copied into every kit.
+/// The external programs run side by side. Returns the names of the lists that were made.
+fn collect_inventory(s: &Settings, items: &[&Item], dir: &Path) -> Vec<String> {
+    let _ = fs::create_dir_all(dir);
     let inv = &s.inventory;
     let mut done: Vec<String> = vec![];
-    if inv.programs {
-        if sys::has_tool("winget") {
-            let f = dir.join("winget-export.json");
-            sys::run("winget", &["export", "-o", &f.to_string_lossy(), "--accept-source-agreements", "--disable-interactivity"]);
-        }
-        write_text(&dir.join("installed-programs.csv"), &installed_programs_csv());
-        done.push(tr!("inv.programs"));
-    }
-    if inv.extensions {
-        for cli in EDITOR_CLIS {
-            if let Some((0, text)) = sys::run(cli, &["--list-extensions"]) {
-                if !text.trim().is_empty() {
-                    write_text(&dir.join(format!("extensions-{}.txt", cli)), &text);
+    std::thread::scope(|sc| {
+        let programs = inv.programs.then(|| {
+            sc.spawn(|| {
+                if sys::has_tool("winget") {
+                    let f = dir.join("winget-export.json");
+                    sys::run("winget", &["export", "-o", &f.to_string_lossy(), "--accept-source-agreements", "--disable-interactivity"]);
                 }
-            }
-        }
-        done.push(tr!("inv.extensions"));
-    }
-    if inv.packages {
-        if let Some((0, text)) = sys::run("pip", &["list", "--format=freeze", "--disable-pip-version-check"]) {
-            write_text(&dir.join("pip-global.txt"), &text);
-        }
-        if let Some((_, text)) = sys::run("npm", &["ls", "-g", "--depth=0", "--json"]) {
-            if text.trim_start().starts_with('{') {
-                write_text(&dir.join("npm-global.json"), &text);
-            }
-        }
-        done.push(tr!("inv.packages"));
-    }
-    if inv.tasks {
-        let td = dir.join("tasks");
-        let _ = fs::remove_dir_all(&td);
-        let _ = fs::create_dir_all(&td);
-        for (name, xml) in sys::user_tasks() {
-            let _ = fs::write(td.join(format!("{}.xml", safe_name(&name))), utf16_bytes(&xml));
-        }
-        done.push(tr!("inv.tasks"));
-    }
-    if inv.startup {
-        let sd = dir.join("startup");
-        let _ = fs::remove_dir_all(&sd);
-        let _ = fs::create_dir_all(&sd);
-        if let Some(st) = sys::known_folder("Startup") {
-            if let Ok(rd) = fs::read_dir(st) {
-                for e in rd.flatten() {
-                    let name = e.file_name();
-                    if e.path().is_file() && name.to_string_lossy().to_lowercase() != "desktop.ini" {
-                        let _ = fs::copy(e.path(), sd.join(name));
+                write_text(&dir.join("installed-programs.csv"), &installed_programs_csv());
+            })
+        });
+        let extensions = inv.extensions.then(|| {
+            sc.spawn(|| {
+                std::thread::scope(|s2| {
+                    for cli in EDITOR_CLIS.iter().filter(|c| sys::has_tool(c)) {
+                        s2.spawn(move || {
+                            if let Some((0, text)) = sys::run(cli, &["--list-extensions"]) {
+                                if !text.trim().is_empty() {
+                                    write_text(&dir.join(format!("extensions-{}.txt", cli)), &text);
+                                }
+                            }
+                        });
+                    }
+                });
+            })
+        });
+        let packages = inv.packages.then(|| {
+            sc.spawn(|| {
+                std::thread::scope(|s2| {
+                    s2.spawn(|| {
+                        if let Some((0, text)) = sys::run("pip", &["list", "--format=freeze", "--disable-pip-version-check"]) {
+                            write_text(&dir.join("pip-global.txt"), &text);
+                        }
+                    });
+                    if npm_may_have_globals() {
+                        s2.spawn(|| {
+                            if let Some((_, text)) = sys::run("npm", &["ls", "-g", "--depth=0", "--json"]) {
+                                if text.trim_start().starts_with('{') {
+                                    write_text(&dir.join("npm-global.json"), &text);
+                                }
+                            }
+                        });
+                    }
+                });
+            })
+        });
+        let tasks = inv.tasks.then(|| {
+            sc.spawn(|| {
+                let td = dir.join("tasks");
+                let _ = fs::create_dir_all(&td);
+                for (name, xml) in sys::user_tasks() {
+                    let _ = fs::write(td.join(format!("{}.xml", safe_name(&name))), utf16_bytes(&xml));
+                }
+            })
+        });
+        let startup = inv.startup.then(|| {
+            sc.spawn(|| {
+                let sd = dir.join("startup");
+                let _ = fs::create_dir_all(&sd);
+                if let Some(st) = sys::known_folder("Startup") {
+                    if let Ok(rd) = fs::read_dir(st) {
+                        for e in rd.flatten() {
+                            let name = e.file_name();
+                            if e.path().is_file() && name.to_string_lossy().to_lowercase() != "desktop.ini" {
+                                let _ = fs::copy(e.path(), sd.join(name));
+                            }
+                        }
                     }
                 }
+                let reg = dir.join("startup-registry.reg");
+                sys::run("reg", &["export", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", &reg.to_string_lossy(), "/y"]);
+            })
+        });
+        // How the system was laid out - for reference; the kit never changes these things itself.
+        let layout = sc.spawn(|| {
+            let mut layout = String::from("Drives:\r\n");
+            for d in sys::drives() {
+                layout += &format!("  {} {:<14} {:>8.0} GB, free {:>8.0} GB{}\r\n", d.root, d.label, d.total as f64 / 1073741824.0, d.free as f64 / 1073741824.0, if d.enc { ", BitLocker" } else { "" });
+            }
+            layout += "Profile folders:\r\n";
+            for k in ["Desktop", "MyDocuments", "MyPictures", "MyVideos", "MyMusic", "Downloads"] {
+                layout += &format!("  {:<12} = {}\r\n", k, sys::known_folder(k).unwrap_or_default());
+            }
+            layout += &format!("WSL: {}\r\n", sys::wsl_distros().join(", "));
+            layout += &format!("Computer: {}\r\n", std::env::var("COMPUTERNAME").unwrap_or_default());
+            write_text(&dir.join("system-layout.txt"), &layout);
+        });
+        // State of git repositories in project folders: branch, last commit, uncommitted changes.
+        let git = sys::has_tool("git").then(|| {
+            sc.spawn(|| {
+                let mut repos: Vec<String> = vec![];
+                for m in items.iter().filter(|m| m.group == "projects") {
+                    let p = sys::item_path(m);
+                    if Path::new(&p).join(".git").exists() {
+                        repos.push(p.clone());
+                    }
+                    if let Ok(rd) = fs::read_dir(&p) {
+                        for e in rd.flatten() {
+                            if e.path().join(".git").exists() {
+                                repos.push(e.path().to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+                if repos.is_empty() {
+                    return;
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let rows: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(vec![]);
+                std::thread::scope(|s2| {
+                    for _ in 0..repos.len().min(8) {
+                        s2.spawn(|| loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(r) = repos.get(i) else { break };
+                            let row = git_row(r);
+                            if let Ok(mut v) = rows.lock() {
+                                v.push((i, row));
+                            }
+                        });
+                    }
+                });
+                let mut rows = rows.into_inner().unwrap_or_default();
+                rows.sort_by_key(|r| r.0);
+                let mut text = String::from("\u{feff}\"Repo\",\"Branch\",\"Commit\",\"Dirty\",\"Remote\"\r\n");
+                for (_, r) in rows {
+                    text += &r;
+                }
+                write_text(&dir.join("git-repos-state.csv"), &text);
+            })
+        });
+        for (flag, name) in [(programs, "inv.programs"), (extensions, "inv.extensions"), (packages, "inv.packages"), (tasks, "inv.tasks"), (startup, "inv.startup")] {
+            if let Some(h) = flag {
+                let _ = h.join();
+                done.push(tr!(name));
             }
         }
-        let reg = dir.join("startup-registry.reg");
-        sys::run("reg", &["export", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", &reg.to_string_lossy(), "/y"]);
-        done.push(tr!("inv.startup"));
-    }
-    // How the system was laid out - for reference; the kit never changes these things itself.
-    let mut layout = String::from("Drives:\r\n");
-    for d in sys::drives() {
-        layout += &format!("  {} {:<14} {:>8.0} GB, free {:>8.0} GB{}\r\n", d.root, d.label, d.total as f64 / 1073741824.0, d.free as f64 / 1073741824.0, if d.enc { ", BitLocker" } else { "" });
-    }
-    layout += "Profile folders:\r\n";
-    for k in ["Desktop", "MyDocuments", "MyPictures", "MyVideos", "MyMusic", "Downloads"] {
-        layout += &format!("  {:<12} = {}\r\n", k, sys::known_folder(k).unwrap_or_default());
-    }
-    layout += &format!("WSL: {}\r\n", sys::wsl_distros().join(", "));
-    layout += &format!("Computer: {}\r\n", std::env::var("COMPUTERNAME").unwrap_or_default());
-    write_text(&dir.join("system-layout.txt"), &layout);
+        let _ = layout.join();
+        if let Some(h) = git {
+            let _ = h.join();
+        }
+    });
+    done
+}
 
-    // State of git repositories in project folders: branch, last commit, uncommitted changes.
-    if sys::has_tool("git") {
-        let mut rows = String::from("\u{feff}\"Repo\",\"Branch\",\"Commit\",\"Dirty\",\"Remote\"\r\n");
-        let mut any = false;
-        for m in items.iter().filter(|m| m.group == "projects") {
-            let p = sys::item_path(m);
-            let mut list = vec![];
-            if Path::new(&p).join(".git").exists() {
-                list.push(p.clone());
+/// Copies a folder tree (files are overwritten, nothing else is touched).
+fn copy_tree(from: &Path, to: &Path) {
+    let _ = fs::create_dir_all(to);
+    if let Ok(rd) = fs::read_dir(from) {
+        for e in rd.flatten() {
+            let target = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy_tree(&e.path(), &target);
+            } else {
+                let _ = fs::copy(e.path(), &target);
             }
-            if let Ok(rd) = fs::read_dir(&p) {
-                for e in rd.flatten() {
-                    if e.path().join(".git").exists() {
-                        list.push(e.path().to_string_lossy().into_owned());
-                    }
-                }
-            }
-            for r in list {
-                let g = |args: &[&str]| sys::run("git", &[&["-C", r.as_str()], args].concat()).map(|(_, o)| o.trim().to_string()).unwrap_or_default();
-                let dirty = g(&["status", "--porcelain"]).lines().count();
-                rows += &format!("{},{},{},{},{}\r\n", csv(&r), csv(&g(&["rev-parse", "--abbrev-ref", "HEAD"])), csv(&g(&["log", "-1", "--format=%h %ci %s"])), dirty, csv(&g(&["remote", "get-url", "origin"])));
-                any = true;
-            }
-        }
-        if any {
-            write_text(&dir.join("git-repos-state.csv"), &rows);
         }
     }
+}
+
+/// `C:\a\b` -> `/mnt/c/a/b`, the way WSL sees a Windows path. None for anything that is not a drive path.
+pub fn wsl_path(p: &str) -> Option<String> {
+    let b = p.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return None;
+    }
+    Some(format!("/mnt/{}{}", (b[0] as char).to_ascii_lowercase(), p[2..].replace('\\', "/")))
+}
+
+/// Puts the collected lists into this kit and adds what depends on the kit itself: WSL archives, Wi-Fi, drivers.
+fn save_inventory(s: &Settings, kit: &Path, enc: bool, collected: &Path, mut done: Vec<String>, out: &Out) {
+    let dir = kit.join("inventory");
+    let _ = fs::create_dir_all(&dir);
+    for sub in ["tasks", "startup"] {
+        if collected.join(sub).is_dir() {
+            let _ = fs::remove_dir_all(dir.join(sub)); // these two are rebuilt from scratch each time
+        }
+    }
+    copy_tree(collected, &dir);
+    let inv = &s.inventory;
     if inv.wsl {
         // Home folders of each Linux distribution, once a week.
         for distro in sys::wsl_distros() {
@@ -221,8 +319,10 @@ fn save_inventory(s: &Settings, items: &[&Item], kit: &Path, enc: bool, out: &Ou
             let _ = fs::create_dir_all(kit.join("wsl"));
             let t = tmp.join(format!("{}-home.tgz", safe));
             let ts = t.to_string_lossy().into_owned();
-            let lin = format!("/mnt/{}{}", ts[..1].to_lowercase(), ts[2..].replace('\\', "/"));
-            let ok = sys::run_ok("wsl", &["-d", &distro, "-u", "root", "--", "tar", "-czf", &lin, "-C", "/home", "."]);
+            let ok = match wsl_path(&ts) {
+                Some(lin) => sys::run_ok("wsl", &["-d", &distro, "-u", "root", "--", "tar", "-czf", &lin, "-C", "/home", "."]),
+                None => false,
+            };
             if ok && fs::metadata(&t).map(|m| m.len() > 0).unwrap_or(false) && (fs::rename(&t, &tgz).is_ok() || fs::copy(&t, &tgz).is_ok()) {
                 out.line(tr!("upd.wsl.ok", distro));
             } else {
@@ -266,12 +366,27 @@ fn save_inventory(s: &Settings, items: &[&Item], kit: &Path, enc: bool, out: &Ou
     }
 }
 
+/// Same size and (to 2 s) the same time.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(x), Ok(y)) = (fs::metadata(a), fs::metadata(b)) else { return false };
+    if x.len() != y.len() {
+        return false;
+    }
+    match (x.modified(), y.modified()) {
+        (Ok(p), Ok(q)) => p.duration_since(q).unwrap_or_else(|e| e.duration()).as_secs() < 2,
+        _ => false,
+    }
+}
+
 /// The kit carries its own copy of the program, so it can restore on a clean Windows with nothing installed.
 fn copy_program_into(kit: &Path) {
     let dir = kit.join("_kit");
     let _ = fs::create_dir_all(&dir);
     if let Ok(exe) = std::env::current_exe() {
-        let _ = fs::copy(&exe, dir.join("ReinstallKit.exe"));
+        let target = dir.join("ReinstallKit.exe");
+        if !same_file(&exe, &target) {
+            let _ = fs::copy(&exe, &target);
+        }
     }
     for f in ["settings.json", "catalog.json"] {
         let p = app_dir().join(f);
@@ -303,7 +418,54 @@ fn prune(kit: &Path, keep_days: i64) {
     }
 }
 
-/// Exit codes: 0 done, 1 done with errors, 2 nothing to do or not set up, 3 skipped (automatic run).
+/// On a disk that is not encrypted the secrets must not stay: their folders and the secret files of other
+/// items are removed from the kit and from "_versions". This is the one place where files are really deleted,
+/// and it only touches secret paths of the items inside the kit. Returns the number of files removed.
+fn purge_secrets(kit: &Path, items: &[&Item], out: &Out, errors: &mut Vec<String>) -> u64 {
+    let days: Vec<PathBuf> = fs::read_dir(kit.join("_versions")).map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()).collect()).unwrap_or_default();
+    let mut total = 0;
+    for m in items {
+        if m.dest.is_empty() || crate::settings::dest_problem(&m.dest).is_some() {
+            continue; // never delete by a path that was not checked
+        }
+        let mut n = 0;
+        let mut places = vec![kit.join(&m.dest)];
+        places.extend(days.iter().map(|d| d.join(&m.dest)));
+        if m.secret {
+            for p in &places {
+                match crate::sync::purge_dir(p) {
+                    Ok(c) => n += c,
+                    Err(e) => errors.push(format!("{}: {}", p.display(), e)),
+                }
+            }
+        } else if !m.secret_files.is_empty() {
+            for p in &places {
+                let (c, errs) = crate::sync::purge_matching(p, &m.secret_files);
+                n += c;
+                errors.extend(errs);
+            }
+        }
+        if n > 0 {
+            out.line(tr!("upd.purged", item_title(m), n));
+            total += n;
+        }
+    }
+    total
+}
+
+/// One folder of one item, ready to be copied.
+struct Job<'a> {
+    title: String,
+    name: String,
+    item: Option<&'a Item>,
+    plan: Option<crate::sync::Plan>,
+    errs: Vec<String>,
+    /// Ready-made row for an item that is not copied here.
+    row: Option<String>,
+}
+
+/// Exit codes: 0 done, 1 done with errors or with a place or item that was skipped, 2 nothing to do or
+/// not set up, 3 skipped (automatic run), 4 stopped on request.
 pub fn run(dry: bool, auto: bool, out: Out) -> i32 {
     let code = run_inner(dry, auto, &out);
     out.send(Msg::Done(code));
@@ -311,13 +473,37 @@ pub fn run(dry: bool, auto: bool, out: Out) -> i32 {
 }
 
 fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
-    let Some(s) = Settings::load(&crate::settings::settings_path()) else {
-        if !auto {
-            out.line(tr!("upd.notconfigured"));
+    // Nothing in the journal for a dry run: it would pass as the last real run.
+    let jr = |text: &str| {
+        if !dry {
+            journal(text);
         }
-        return if auto { 3 } else { 2 };
     };
-    let items = s.active_items();
+    let s = match Settings::load_checked(&crate::settings::settings_path()) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            if !auto {
+                out.line(tr!("upd.notconfigured"));
+            }
+            return if auto { 3 } else { 2 };
+        }
+        Err(e) => {
+            let text = tr!("upd.badsettings", e);
+            out.line(text.clone());
+            jr(&format!("skip: {}", text));
+            if auto && !dry {
+                out.send(Msg::Toast(tr!("toast.badsettings"), e));
+            }
+            return if auto { 3 } else { 2 };
+        }
+    };
+    // Items whose folder inside the kit is unusable are not copied, and that is said loudly.
+    let bad = s.validate();
+    for (_, msg) in &bad {
+        out.line(msg.clone());
+        jr(&format!("skip: {}", msg));
+    }
+    let items: Vec<&Item> = s.items.iter().enumerate().filter(|(i, m)| m.enabled && !bad.iter().any(|(b, _)| b == i)).map(|(_, m)| m).collect();
     let dests = s.dests();
     if dests.is_empty() || items.is_empty() {
         if !auto {
@@ -328,6 +514,8 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
     let Some(_lock) = sys::single_instance() else {
         if !auto {
             out.line(tr!("upd.running"));
+        } else {
+            journal(&format!("skip: {}", tr!("upd.running")));
         }
         return if auto { 3 } else { 2 };
     };
@@ -337,12 +525,14 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
     // marker on several disks) means nothing is copied there and no folder is created.
     let mut targets: Vec<PathBuf> = vec![];
     let mut problems: Vec<String> = vec![];
+    let mut skipped = bad.len();
     for d in &dests {
         let place = match disk::resolve(d) {
             Place::Ready(p) => p,
             Place::Offline => {
                 if !auto {
                     out.line(tr!("upd.dest.missing", d));
+                    skipped += 1; // by hand an unplugged disk is a reason to tell; on schedule it is the normal state
                 }
                 continue;
             }
@@ -352,15 +542,17 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                     text = format!("{} {}", text, tr!("upd.dest.unmarked", found.join(", ")));
                 }
                 out.line(text.clone());
-                journal(&format!("skip: {}", text));
+                jr(&format!("skip: {}", text));
                 problems.push(d.clone());
+                skipped += 1;
                 continue;
             }
             Place::Many(found) => {
                 let text = tr!("upd.dest.many", d, found.join(", "));
                 out.line(text.clone());
-                journal(&format!("skip: {}", text));
+                jr(&format!("skip: {}", text));
                 problems.push(d.clone());
+                skipped += 1;
                 continue;
             }
         };
@@ -388,84 +580,153 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
     let mut step = 0;
     let mut any_err = 0u64;
     let mut toast: Vec<String> = vec![];
+    let mut ctl = Ctl::new(Some(out.clone()), s.copy_threads as usize);
+    ctl.background = auto;
+    if auto {
+        sys::background_thread();
+    }
+    let inv_dir = std::env::temp_dir().join(format!("ReinstallKit-lists-{}", std::process::id()));
 
-    for kit in &targets {
-        let started = std::time::Instant::now();
-        let kit_s = kit.to_string_lossy().into_owned();
-        let place = kit.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let enc = sys::is_encrypted(&kit_s);
-        // The kit folder is never created here: it already exists, because the marker is inside it.
-        out.line("");
-        out.line(format!("{}{}{}", tr!("upd.kit", kit_s), if enc { format!("  {}", tr!("upd.kit.enc")) } else { String::new() }, if dry { format!("   {}", tr!("upd.dry")) } else { String::new() }));
-        let mut total = Stats::default();
-        let mut rows: Vec<String> = vec![];
+    let code = std::thread::scope(|sc| {
+        // The lists of programs and the like are collected while the files are being copied.
+        let mut collector = if dry { None } else { Some(sc.spawn(|| collect_inventory(&s, &items, &inv_dir))) };
+        let mut collected: Option<Vec<String>> = None;
 
-        for m in &items {
-            let title = item_title(m);
+        for kit in &targets {
+            let started = std::time::Instant::now();
+            let kit_s = kit.to_string_lossy().into_owned();
+            let place = kit.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let enc = sys::is_encrypted(&kit_s);
+            let secrets_off = s.secrets_only_encrypted && !enc;
+            // The kit folder is never created here: it already exists, because the marker is inside it.
+            out.line("");
+            out.line(format!("{}{}{}", tr!("upd.kit", kit_s), if enc { format!("  {}", tr!("upd.kit.enc")) } else { String::new() }, if dry { format!("   {}", tr!("upd.dry")) } else { String::new() }));
+            let mut total = Stats::default();
+            let mut rows: Vec<String> = vec![];
+            let mut log_errs: Vec<String> = vec![];
+
+            if secrets_off && !dry {
+                let removed = purge_secrets(kit, &items, out, &mut log_errs);
+                total.errors += log_errs.len() as u64;
+                if removed > 0 {
+                    jr(&format!("secrets removed from {}: {}", place, removed));
+                }
+            }
+
+            // First look at everything, so the window knows how much there is to copy.
+            out.status(tr!("upd.step.plan"));
+            let mut jobs: Vec<Job> = vec![];
+            for m in &items {
+                let title = item_title(m);
+                let name = pad(&title, 35);
+                let mut job = Job { title, name, item: Some(m), plan: None, errs: vec![], row: None };
+                if m.secret && secrets_off {
+                    job.row = Some(format!("{} {}", job.name, tr!("upd.row.enc")));
+                } else {
+                    let src = sys::item_path(m);
+                    if src.is_empty() || !Path::new(&src).is_dir() {
+                        job.row = Some(format!("{} {}", job.name, tr!("upd.row.missing")));
+                    } else {
+                        let mut ex = m.exclude.clone();
+                        if ["personal", "projects", "custom"].contains(&m.group.as_str()) {
+                            ex.extend(s.exclude_always.iter().cloned());
+                        }
+                        if secrets_off {
+                            ex.extend(m.secret_files.iter().cloned());
+                        }
+                        let versions = kit.join("_versions").join(&stamp).join(&m.dest);
+                        job.plan = Some(plan_sync(Path::new(&src), &kit.join(&m.dest), &versions, Some(kit), &ex, &m.files, &mut job.errs));
+                        if let Some(p) = &job.plan {
+                            ctl.plan(p.bytes());
+                        }
+                    }
+                }
+                jobs.push(job);
+                if ctl.stopped() {
+                    break;
+                }
+            }
+            ctl.report(true);
+
+            for job in jobs {
+                step += 1;
+                out.progress(step, steps, &job.title);
+                if ctl.stopped() {
+                    break;
+                }
+                if let Some(r) = job.row {
+                    out.line(r.clone());
+                    rows.push(r);
+                    continue;
+                }
+                let (Some(plan), Some(_)) = (job.plan, job.item) else { continue };
+                let mut errs = job.errs;
+                let st = execute(&plan, dry, &ctl, &mut errs);
+                ctl.report(true);
+                append_log(&log, &errs);
+                total.copied += st.copied;
+                total.bytes += st.bytes;
+                total.versioned += st.versioned;
+                total.errors += st.errors;
+                total.cleaned += st.cleaned;
+                total.stopped |= st.stopped;
+                let r = format!("{} {}", job.name, tr!("upd.row", format!("{:>6}", st.copied), format!("{:>9}", fmt_size(st.bytes)), format!("{:>5}", st.versioned), st.errors));
+                out.line(r.clone());
+                rows.push(r);
+                if st.cleaned > 0 {
+                    out.line(tr!("upd.cleaned", st.cleaned));
+                }
+                if st.stopped {
+                    break;
+                }
+            }
+            append_log(&log, &log_errs);
+
+            if total.stopped || ctl.stopped() {
+                out.line(tr!("upd.stopped"));
+                jr("update: stopped on request");
+                return 4;
+            }
+
             step += 1;
-            out.progress(step, steps, &title);
-            let name = pad(&title, 35);
-            if m.secret && s.secrets_only_encrypted && !enc {
-                let r = format!("{} {}", name, tr!("upd.row.enc"));
-                out.line(r.clone());
-                rows.push(r);
-                continue;
+            out.progress(step, steps, &tr!("upd.step.inventory"));
+            if !dry {
+                if let Some(h) = collector.take() {
+                    collected = h.join().ok();
+                }
+                save_inventory(&s, kit, enc, &inv_dir, collected.clone().unwrap_or_default(), out);
             }
-            let src = sys::item_path(m);
-            if src.is_empty() || !Path::new(&src).is_dir() {
-                let r = format!("{} {}", name, tr!("upd.row.missing"));
-                out.line(r.clone());
-                rows.push(r);
-                continue;
+            step += 1;
+            out.progress(step, steps, &tr!("upd.step.finish"));
+            if !dry {
+                copy_program_into(kit);
+                prune(kit, s.keep_days());
             }
-            let mut ex = m.exclude.clone();
-            if ["personal", "projects", "custom"].contains(&m.group.as_str()) {
-                ex.extend(s.exclude_always.iter().cloned());
-            }
-            if s.secrets_only_encrypted && !enc {
-                ex.extend(m.secret_files.iter().cloned());
-            }
-            let mut errs: Vec<String> = vec![];
-            let st = sync_dir(Path::new(&src), &kit.join(&m.dest), &kit.join("_versions").join(&stamp).join(&m.dest), &ex, &m.files, dry, &mut errs);
-            append_log(&log, &errs);
-            total.copied += st.copied;
-            total.bytes += st.bytes;
-            total.versioned += st.versioned;
-            total.errors += st.errors;
-            let r = format!("{} {}", name, tr!("upd.row", format!("{:>6}", st.copied), format!("{:>9}", fmt_size(st.bytes)), format!("{:>5}", st.versioned), st.errors));
-            out.line(r.clone());
-            rows.push(r);
-        }
 
-        step += 1;
-        out.progress(step, steps, &tr!("upd.step.inventory"));
-        if !dry {
-            save_inventory(&s, &items, kit, enc, out);
+            let free = sys::root_of(&kit_s).and_then(|r| sys::free_space(&r)).map(|f| f.0).unwrap_or(0);
+            let mins = (started.elapsed().as_secs_f64() / 60.0).round() as u64;
+            let mut sum = tr!("upd.sum", place, total.copied, fmt_size(total.bytes), total.versioned, total.errors, mins, fmt_size(free));
+            if dry {
+                sum = format!("{} {}", sum, tr!("upd.dry"));
+            }
+            out.line(format!("{} {}", tr!("upd.total"), sum));
+            if total.errors > 0 {
+                out.line(tr!("upd.errhint", log.display()));
+            }
+            jr(&format!("update: {}", sum));
+            any_err += total.errors;
+            toast.push(if total.errors > 0 { tr!("toast.line.err", place, total.errors) } else { tr!("toast.line.ok", place, total.copied) });
+            // "Updated" is written only after a copy without errors: a failed one is tried again at the next run.
+            if !dry && total.errors == 0 {
+                let text = format!("{}\r\n{}\r\n\r\n{}\r\n", Local::now().format("%Y-%m-%d %H:%M"), sum, rows.join("\r\n"));
+                write_text(&kit.join("_updated.txt"), &text);
+            }
         }
-        step += 1;
-        out.progress(step, steps, &tr!("upd.step.finish"));
-        if !dry {
-            copy_program_into(kit);
-            prune(kit, s.keep_days());
-        }
-
-        let free = sys::root_of(&kit_s).and_then(|r| sys::free_space(&r)).map(|f| f.0).unwrap_or(0);
-        let mins = (started.elapsed().as_secs_f64() / 60.0).round() as u64;
-        let mut sum = tr!("upd.sum", place, total.copied, fmt_size(total.bytes), total.versioned, total.errors, mins, fmt_size(free));
-        if dry {
-            sum = format!("{} {}", sum, tr!("upd.dry"));
-        }
-        out.line(format!("{} {}", tr!("upd.total"), sum));
-        if total.errors > 0 {
-            out.line(tr!("upd.errhint", log.display()));
-        }
-        journal(&format!("update: {}", sum));
-        any_err += total.errors;
-        toast.push(if total.errors > 0 { tr!("toast.line.err", place, total.errors) } else { tr!("toast.line.ok", place, total.copied) });
-        if !dry {
-            let text = format!("{}\r\n{}\r\n\r\n{}\r\n", Local::now().format("%Y-%m-%d %H:%M"), sum, rows.join("\r\n"));
-            write_text(&kit.join("_updated.txt"), &text);
-        }
+        -1
+    });
+    let _ = fs::remove_dir_all(&inv_dir);
+    if code == 4 {
+        return 4;
     }
 
     if auto && !dry && s.notify {
@@ -474,9 +735,23 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
         }
         out.send(Msg::Toast(if any_err > 0 || !problems.is_empty() { tr!("toast.err") } else { tr!("toast.ok") }, toast.join("; ")));
     }
-    if any_err > 0 {
+    if any_err > 0 || skipped > 0 {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wsl_paths_do_not_panic() {
+        assert_eq!(wsl_path(r"C:\ProgramData\ReinstallKit\x.tgz").as_deref(), Some("/mnt/c/ProgramData/ReinstallKit/x.tgz"));
+        assert_eq!(wsl_path("é"), None);
+        assert_eq!(wsl_path("a"), None);
+        assert_eq!(wsl_path(r"\\server\share"), None);
+        assert_eq!(wsl_path(""), None);
     }
 }

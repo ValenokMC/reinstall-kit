@@ -464,6 +464,7 @@ impl App {
                     self.log.push_str(&s);
                     self.log.push('\n');
                 }
+                Msg::Bytes(..) => {} // shown by the redesigned window; this keeps the build whole meanwhile
                 Msg::Progress(i, n, label) => {
                     self.prog = (i.saturating_sub(1), n);
                     self.prog_text = format!("{}   ·   {} / {}", label, i, n);

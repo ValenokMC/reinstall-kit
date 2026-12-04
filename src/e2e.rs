@@ -426,8 +426,17 @@ fn secrets_stay_off_a_disk_that_is_not_encrypted() {
     put(&vd.join(r"files\data\old.pem"), "OLD");
     put(&vd.join(r"files\data\keep.txt"), "fine");
 
-    // the same disk without encryption: the secrets are removed from the kit and from the old versions, nothing else
+    // the same disk without encryption, on schedule: secrets are not copied, but nothing is deleted
+    // (the scheduled run cannot ask and BitLocker may only be suspended for a restart)
     crate::sys::set_encrypted_for_tests(Some(false));
+    let _ = fs::remove_file(kit.join("_updated.txt"));
+    let r = sb.update(false, true);
+    assert!(r.text().contains("upd.secrets.kept"), "{}", r.text());
+    assert!(kit.join(r"files\keys\id_ed25519").is_file() && vd.join(r"files\keys\old").is_file());
+    assert!(!r.text().contains("upd.purged"));
+
+    // by hand, with Windows saying plainly that the disk has no BitLocker: the secrets are removed from the
+    // kit and from the old versions, nothing else
     let r = sb.update(false, false);
     assert_eq!(r.code, 0, "{}", r.text());
     assert!(r.text().contains("upd.purged"));

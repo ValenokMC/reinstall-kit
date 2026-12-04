@@ -82,7 +82,7 @@ and you can edit it by hand:
 | Key | Meaning |
 | --- | --- |
 | `destinations` | One or two places for the copy. A `ReinstallKit` folder lives inside each. The place is found by the marker file `ReinstallKit\.reinstallkit-disk`, not by the drive letter - see below. |
-| `secretsOnlyEncrypted` | `true`: items marked `secret` go only to a BitLocker-protected drive. On a drive that is not protected, secrets already saved there earlier are removed from the kit and from `_versions` (the only place where the program really deletes files, and only secret paths of the items inside the kit). |
+| `secretsOnlyEncrypted` | `true`: items marked `secret` go only to a BitLocker-protected drive. On a drive that is not protected, secrets already saved there earlier are removed from the kit and from `_versions` (the only place where the program really deletes files, and only secret paths of the items inside the kit). They are removed only by an update you start yourself and only when Windows says plainly that the drive has no BitLocker; the scheduled run and a drive whose state is unclear (a network folder, BitLocker suspended) only stop new copies and say that the old ones are kept. |
 | `keepVersionsDays` | How many days previous versions of files are kept. |
 | `copyThreads` | How many files are copied side by side (small ones; default 4, `1` = one by one). The upper limit: on a stick, a hard disk or an unknown disk the program uses at most 2, on a network share 1, and the scheduled run at most 2 at low priority. See `docs/perf.md`. |
 | `schedule` | `enabled` and `time` of the daily update. |
@@ -125,7 +125,7 @@ Tested on Windows 11: build, scanning, setup, updating into a folder, versions a
 Check, Restore in "Just show" mode, the installer, the daily task in Task Scheduler, and the automatic run
 with its notification.
 
-Version 1.1 adds 111 automatic tests (`cargo test`): the full update -> check -> restore cycle in temporary folders
+Version 1.1 adds 116 automatic tests (`cargo test`): the full update -> check -> restore cycle in temporary folders
 with a byte-for-byte comparison of what was restored, interruption and stop, broken settings, bad `dest`, secrets,
 disks with and without the marker, plus every screen of the window in both themes, two sizes and two languages
 (frames are drawn without a window or GPU) and text contrast.
@@ -149,7 +149,13 @@ Until you have tried a restore yourself, keep another backup of the things you c
   time, copies through a temporary name (`*.rk-part`) and moves the old version to `_versions` only after the new file is whole,
   so an error or a stop never leaves a file missing from the kit; leftovers of a killed copy are cleaned at the next update.
   Small files are copied by several threads, big ones with Windows' `CopyFile2` (with progress and cancel).
-  Replaced or deleted files are moved to `_versions` instead of being deleted (several changes in one day keep every version).
+  Replaced or deleted files are moved to `_versions` instead of being deleted (several changes in one day keep every version;
+  a saved version is never replaced).
+- **Guards against mistakes:** if a source folder suddenly is empty, or most of a large folder (50 files or more) is gone at once,
+  nothing is moved out of the kit: the files stay and the update reports it. Only one update of a kit runs at a time
+  (a lock file `.rk-lock` in the kit, gone when the run ends), and if the drive is unplugged during an update and another drive
+  takes its letter, the update stops instead of writing to the wrong drive. An unknown option (say `--version`) prints a short
+  message and exits with code 2.
 - For some jobs it calls tools that Windows or you already have: `winget`, `code`, `pip`, `npm`, `git`, `wsl`,
   `netsh`, `pnputil`, `reg`. Nothing is downloaded.
 - Texts are in [assets/lang](assets/lang); the catalog of programs is in [assets/catalog.json](assets/catalog.json).

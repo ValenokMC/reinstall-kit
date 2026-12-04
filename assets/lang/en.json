@@ -519,5 +519,10 @@
   "ui.set.glass.no": "Needs Windows 11 version 22H2 or later.",
   "ui.set.glass.safe": "Safe graphics is on now: the window has no transparency and no effects.",
   "ui.set.glass.restart": "Takes effect after the program restarts",
-  "ui.gfx.crash": "Last time the window did not close properly. It is open in safe graphics mode now."
+  "ui.gfx.crash": "Last time the window did not close properly. It is open in safe graphics mode now.",
+  "upd.secrets.kept": "Secrets from earlier copies are still in the kit, and the disk is not encrypted. They are removed only by a manual \"Update now\", and only when Windows says plainly that BitLocker is off on the disk (not suspended and not still encrypting).",
+  "upd.kit.busy": "{0}: another copy of the program is updating this kit right now - skipped",
+  "upd.place.lost": "{0}: the backup disk was unplugged or replaced by another one during the run - nothing more is written there; the kit is finished at the next update",
+  "upd.held": "{0}: {1} files are gone from the source at once. They are kept in the kit. If you deleted them on purpose, remove them from the kit by hand.",
+  "arg.unknown": "Unknown option: {0}. Options: --update, --update-dry, --check, --restore-dry <kit folder>, --scan, --mark <place>, --safe-gfx."
 }

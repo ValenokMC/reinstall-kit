@@ -138,6 +138,8 @@ pub struct Stats {
     pub cleaned: u64,
     /// The job was asked to stop and did not finish.
     pub stopped: bool,
+    /// Files gone from the source that were NOT moved out of the kit, because too many went at once.
+    pub held: u64,
 }
 
 /// Progress, cancellation and tuning of one running job (shared by all its threads).
@@ -154,6 +156,16 @@ pub struct Ctl {
     pub background: bool,
     /// Files of this size or more are copied one by one, with progress and cancel.
     pub big_from: u64,
+    /// The disk being written to: its marker file and volume serial, checked about once a second.
+    guard: std::sync::Mutex<Option<Guard>>,
+    guard_ms: AtomicU64,
+    lost: AtomicBool,
+}
+
+struct Guard {
+    marker: PathBuf,
+    path: String,
+    serial: Option<u32>,
 }
 
 impl Ctl {
@@ -168,7 +180,38 @@ impl Ctl {
             threads: AtomicUsize::new(threads.clamp(1, 16)),
             background: false,
             big_from: SMALL_MAX,
+            guard: std::sync::Mutex::new(None),
+            guard_ms: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
         }
+    }
+    /// From now on the job writes into `kit`: if its marker disappears or another disk takes the letter
+    /// (the backup disk was unplugged and a different one plugged in), the job stops instead of filling a
+    /// disk nobody chose. Also clears a stop left over from the previous place.
+    pub fn watch_place(&self, kit: &Path) {
+        let path = kit.to_string_lossy().into_owned();
+        let serial = crate::sys::volume_serial(&path);
+        *self.guard.lock().unwrap_or_else(|e| e.into_inner()) = Some(Guard { marker: kit.join(crate::disk::MARKER), path, serial });
+        self.lost.store(false, Ordering::Relaxed);
+        self.stop.store(false, Ordering::Relaxed);
+    }
+    /// Checks now that the place is still the one that was found by its marker.
+    pub fn place_ok(&self) -> bool {
+        if self.lost.load(Ordering::Relaxed) {
+            return false;
+        }
+        let g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = g.as_ref() else { return true };
+        let ok = g.marker.is_file() && (g.serial.is_none() || crate::sys::volume_serial(&g.path) == g.serial);
+        if !ok {
+            self.lost.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        ok
+    }
+    /// The disk went away or was swapped during the job.
+    pub fn place_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
     /// How many small files go side by side (set per disk: an SSD takes more than a stick or a share).
     pub fn threads(&self) -> usize {
@@ -178,6 +221,12 @@ impl Ctl {
         self.threads.store(n.clamp(1, 16), Ordering::Relaxed);
     }
     pub fn stopped(&self) -> bool {
+        // Between files, about once a second: is it still the same disk?
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.guard_ms.load(Ordering::Relaxed);
+        if now >= last + 1000 && self.guard_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.place_ok();
+        }
         self.stop.load(Ordering::Relaxed) || self.out.as_ref().map(|o| o.stopped()).unwrap_or(false)
     }
     #[cfg(test)]
@@ -380,6 +429,9 @@ pub struct Task {
     replaces: bool,
 }
 
+/// More files than this gone from one folder at once, and more than half of it, is not taken as deleted.
+const MASS_GONE: usize = 50;
+
 pub struct Plan {
     dst: PathBuf,
     versions: Option<PathBuf>,
@@ -391,11 +443,13 @@ pub struct Plan {
     /// Errors met while planning (they are already in the caller's list).
     problems: u64,
     refused: bool,
+    /// Gone from the source but kept in the kit (see MASS_GONE).
+    held: u64,
 }
 
 impl Plan {
     fn new(dst: PathBuf, versions: Option<PathBuf>) -> Plan {
-        Plan { dst, versions, tasks: vec![], extras: vec![], parts: vec![], problems: 0, refused: false }
+        Plan { dst, versions, tasks: vec![], extras: vec![], parts: vec![], problems: 0, refused: false, held: 0 }
     }
     pub fn bytes(&self) -> u64 {
         self.tasks.iter().map(|t| t.len).sum()
@@ -497,6 +551,8 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
         errors.extend(derr);
     }
 
+    let source_count = files.iter().filter(|f| !is_part(&f.rel)).count();
+    let mut matched = 0usize;
     for f in files {
         if is_part(&f.rel) {
             continue; // never a user's file worth saving; would clash with our own temporary names
@@ -507,6 +563,7 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
             Some(d) => {
                 skip = same(f.len, f.time, d.len, d.time);
                 replaces = true;
+                matched += 1;
             }
             None if dst_failed => {
                 if let Ok(md) = fs::metadata(&target) {
@@ -525,6 +582,15 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
     if !incomplete {
         plan.extras = dmap.into_values().collect();
         plan.extras.sort_by(|a, b| a.rel.cmp(&b.rel));
+        // An empty source folder (a fresh Windows before the restore, a folder that is not reachable as it
+        // should be, files that became cloud placeholders) must not empty the kit: when everything, or most
+        // of a large folder, is gone at once, nothing is moved away and it is reported instead.
+        let gone = plan.extras.len();
+        if gone > 0 && (source_count == 0 || (gone >= MASS_GONE && gone * 2 > matched + gone)) {
+            plan.held = gone as u64;
+            plan.extras.clear();
+            errors.push(format!("{}: {} files are gone from the source at once; they stay in the kit (if this is meant, remove them from the kit by hand)", src.display(), gone));
+        }
     }
     plan.problems = (errors.len() - before) as u64;
     plan
@@ -643,35 +709,46 @@ fn copy_big(src: &Path, tmp: &Path, ctl: &Ctl) -> io::Result<u64> {
 }
 
 /// Moves a file into the folder of old versions. If that name is taken (several changes in one day)
-/// the older one keeps its place and this one gets " (2)", " (3)"... Returns where it went.
+/// the older one keeps its place and this one gets " (2)", " (3)"... The move never replaces a file, so two
+/// threads that pick the same free name cannot overwrite each other's saved version. Returns where it went.
 fn move_to_versions(file: &Path, versions: &Path, rel: &str) -> io::Result<PathBuf> {
-    let mut target = rel_path(versions, rel);
-    if target.symlink_metadata().is_ok() {
-        let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let ext = target.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let mut n = 2;
-        loop {
-            let cand = target.with_file_name(format!("{} ({}){}", stem, n, ext));
-            if cand.symlink_metadata().is_err() {
-                target = cand;
-                break;
-            }
+    let first = rel_path(versions, rel);
+    let stem = first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = first.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut n = 1u32;
+    let mut fixed = false;
+    loop {
+        let target = if n == 1 { first.clone() } else { first.with_file_name(format!("{} ({}){}", stem, n, ext)) };
+        if n > 1 && target.symlink_metadata().is_ok() {
             n += 1;
+            continue;
         }
-    }
-    let mut attempt = fs::rename(file, &target);
-    if let Err(e) = &attempt {
-        if e.kind() == io::ErrorKind::NotFound {
-            if let Some(p) = target.parent() {
-                fs::create_dir_all(p)?;
+        match move_no_replace(file, &target) {
+            Ok(()) => return Ok(target),
+            Err(e) if e.raw_os_error() == Some(183) || e.raw_os_error() == Some(80) => n += 1, // the name is taken
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !fixed => {
+                fixed = true;
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(p)?;
+                }
             }
-            attempt = fs::rename(file, &target);
-        } else if e.kind() == io::ErrorKind::PermissionDenied {
-            clear_readonly(file);
-            attempt = fs::rename(file, &target);
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !fixed => {
+                fixed = true;
+                clear_readonly(file);
+            }
+            Err(e) => return Err(e),
+        }
+        if n > 10_000 {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many versions of one file in a day"));
         }
     }
-    attempt.map(|_| target)
+}
+
+/// Renames on the same volume, failing (instead of replacing) when `to` exists.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    unsafe { MoveFileExW(&HSTRING::from(from.as_os_str()), &HSTRING::from(to.as_os_str()), MOVE_FILE_FLAGS(0)) }.map_err(|e| hresult_to_io(e.code().0, false))
 }
 
 /// Puts `tmp` under the name `dst`, replacing what is there.
@@ -796,7 +873,7 @@ fn prune_parents(path: &Path, stop: &Path) {
 
 /// Does what the plan says. With `dry` only counts.
 pub fn execute(plan: &Plan, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
-    let mut st = Stats { errors: plan.problems, ..Default::default() };
+    let mut st = Stats { errors: plan.problems, held: plan.held, ..Default::default() };
     if plan.refused {
         return st;
     }
@@ -1605,5 +1682,96 @@ mod tests {
         assert!(!f(&[]).excluded("anything"));
         // Cyrillic is compared without regard to case
         assert!(f(&["*.ТМП"]).excluded("файл.тмп"));
+    }
+
+    // Review finding: an emptied source folder (fresh Windows, unreachable folder) must not empty the kit.
+    #[test]
+    fn an_emptied_source_does_not_empty_the_kit() {
+        let b = base("massgone");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        for i in 0..80 {
+            put(&src.join(format!("f{}.txt", i)), "x");
+        }
+        let c = ctl(4);
+        sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        // a few deleted files are ordinary deletions: they go to versions
+        for i in 0..3 {
+            fs::remove_file(src.join(format!("f{}.txt", i))).unwrap();
+        }
+        let st = sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        assert_eq!((st.versioned, st.held, st.errors), (3, 0, 0));
+        // most of a large folder gone at once: kept, reported, counted as a problem
+        for i in 3..63 {
+            fs::remove_file(src.join(format!("f{}.txt", i))).unwrap();
+        }
+        let mut errs = vec![];
+        let st = sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
+        assert_eq!((st.versioned, st.held), (0, 60));
+        assert!(st.errors >= 1 && errs.iter().any(|e| e.contains("gone from the source")));
+        assert!(dst.join("f10.txt").is_file());
+        // an empty source keeps even a small kit folder
+        let (s2, d2, v2) = (b.join("s2"), b.join("d2"), b.join("v2"));
+        put(&s2.join("settings.json"), "{}");
+        sync(&s2, &d2, &v2, &[], &[], false, &c, &mut vec![]);
+        fs::remove_file(s2.join("settings.json")).unwrap();
+        let st = sync(&s2, &d2, &v2, &[], &[], false, &c, &mut vec![]);
+        assert_eq!((st.versioned, st.held), (0, 1));
+        assert!(d2.join("settings.json").is_file());
+    }
+
+    // Review finding: a saved version is never replaced, even when the name is taken in between.
+    #[test]
+    fn versions_are_never_overwritten() {
+        let b = base("noreplace");
+        let ver = b.join("ver");
+        put(&ver.join("a.txt"), "first");
+        put(&ver.join("a (2).txt"), "second");
+        let f = b.join("kit").join("a.txt");
+        put(&f, "third");
+        let went = move_to_versions(&long(&f), &long(&ver), "a.txt").unwrap();
+        assert!(went.to_string_lossy().ends_with("a (3).txt"), "{}", went.display());
+        assert_eq!(fs::read_to_string(ver.join("a.txt")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(ver.join("a (2).txt")).unwrap(), "second");
+        assert_eq!(fs::read_to_string(ver.join("a (3).txt")).unwrap(), "third");
+        // the plain rename never replaces
+        put(&f, "fourth");
+        assert!(move_no_replace(&long(&f), &long(&ver.join("a.txt"))).is_err());
+        assert_eq!(fs::read_to_string(ver.join("a.txt")).unwrap(), "first");
+        // a folder that does not exist yet is made
+        let went = move_to_versions(&long(&f), &long(&ver), "deep/er/b.txt").unwrap();
+        assert!(went.is_file());
+    }
+
+    // Review finding: when the marker disappears (the disk was unplugged and another took its letter) the job stops.
+    #[test]
+    fn a_job_stops_when_its_disk_goes_away() {
+        let b = base("guard");
+        let kit = b.join("place").join(crate::settings::KIT_FOLDER);
+        put(&kit.join(crate::disk::MARKER), "");
+        let c = ctl(2);
+        c.watch_place(&kit);
+        assert!(c.place_ok() && !c.place_lost() && !c.stopped());
+        fs::remove_file(kit.join(crate::disk::MARKER)).unwrap();
+        assert!(!c.place_ok());
+        assert!(c.place_lost() && c.stopped());
+        // the next place starts clean
+        let kit2 = b.join("place2").join(crate::settings::KIT_FOLDER);
+        put(&kit2.join(crate::disk::MARKER), "");
+        c.watch_place(&kit2);
+        assert!(c.place_ok() && !c.stopped());
+    }
+
+    // Review finding: one update of a kit at a time, whichever copy of the program runs it.
+    #[test]
+    fn a_kit_is_locked_while_it_is_updated() {
+        let b = base("kitlock");
+        let kit = b.join("kit");
+        fs::create_dir_all(&kit).unwrap();
+        let first = crate::sys::lock_kit(&kit).expect("free kit");
+        assert!(first.is_some());
+        assert!(crate::sys::lock_kit(&kit).is_none(), "a second run is refused");
+        drop(first);
+        assert!(!kit.join(".rk-lock").exists(), "the lock file goes away with the run");
+        assert!(crate::sys::lock_kit(&kit).is_some());
     }
 }

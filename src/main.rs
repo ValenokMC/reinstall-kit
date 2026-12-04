@@ -55,6 +55,14 @@ fn headless(job: impl FnOnce(Out) -> i32 + Send) -> (i32, Vec<Msg>) {
     })
 }
 
+/// Arguments the window itself understands.
+const WINDOW_ARGS: [&str; 3] = ["--page", "--selftest", "--safe-gfx"];
+
+/// An option this program does not know (the commands themselves are matched before this is asked).
+fn unknown_option(a: &str) -> bool {
+    a.starts_with("--") && !WINDOW_ARGS.contains(&a)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let s = Settings::load(&settings::settings_path());
@@ -148,6 +156,12 @@ fn main() {
             let _ = writeln!(std::io::stdout(), "{}", serde_json::to_string_pretty(&r).unwrap_or_default());
             0
         }
+        // The window takes only these; anything else starting with "--" is a mistyped command, not a reason
+        // to open a window (a script that calls the program must get an answer and an exit code).
+        a if unknown_option(a) => {
+            let _ = writeln!(std::io::stdout(), "{}", tr!("arg.unknown", a));
+            2
+        }
         _ => {
             ui::run(args);
             0
@@ -175,5 +189,16 @@ mod tests {
         assert_eq!(code, 7);
         assert_eq!(rest.len(), 1);
         assert!(matches!(&rest[0], Msg::Toast(t, x) if t == "title" && x == "text"));
+    }
+
+    // A mistyped command (say --version) answers with exit code 2 instead of opening a window.
+    #[test]
+    fn only_window_options_open_a_window() {
+        for a in ["--version", "--help", "--updte", "--"] {
+            assert!(unknown_option(a), "{a}");
+        }
+        for a in ["", "--page", "--selftest", "--safe-gfx", "setup"] {
+            assert!(!unknown_option(a), "{a}");
+        }
     }
 }

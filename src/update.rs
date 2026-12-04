@@ -298,7 +298,7 @@ pub fn wsl_path(p: &str) -> Option<String> {
 }
 
 /// Puts the collected lists into this kit and adds what depends on the kit itself: WSL archives, Wi-Fi, drivers.
-fn save_inventory(s: &Settings, kit: &Path, enc: bool, collected: &Path, mut done: Vec<String>, out: &Out) {
+fn save_inventory(s: &Settings, kit: &Path, enc: bool, may_purge: bool, collected: &Path, mut done: Vec<String>, out: &Out) {
     let dir = kit.join("inventory");
     let _ = fs::create_dir_all(&dir);
     for sub in ["tasks", "startup"] {
@@ -336,6 +336,10 @@ fn save_inventory(s: &Settings, kit: &Path, enc: bool, collected: &Path, mut don
     if inv.wifi {
         if s.secrets_only_encrypted && !enc {
             out.line(tr!("upd.wifi.enc"));
+            // Wi-Fi keys saved here earlier (in clear text) go too, by the same rule as the other secrets.
+            if may_purge {
+                let _ = fs::remove_dir_all(dir.join("wifi"));
+            }
         } else {
             let wd = dir.join("wifi");
             let _ = fs::remove_dir_all(&wd);
@@ -603,9 +607,20 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
             let started = std::time::Instant::now();
             let kit_s = kit.to_string_lossy().into_owned();
             let place = kit.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            // One update of a kit at a time, whichever copy of the program runs it.
+            let Some(_kit_lock) = sys::lock_kit(kit) else {
+                out.line(tr!("upd.kit.busy", kit_s));
+                jr(&format!("skip: {}", tr!("upd.kit.busy", kit_s)));
+                skipped += 1;
+                continue;
+            };
+            ctl.watch_place(kit);
             let enc = sys::is_encrypted(&kit_s);
             ctl.set_threads(sys::threads_for(sys::media_of(&kit_s), wanted, auto));
             let secrets_off = s.secrets_only_encrypted && !enc;
+            // Deleting secrets needs certainty: never from the scheduled run, and only when Windows says the
+            // disk has no BitLocker at all (not suspended, not still encrypting, not "cannot tell").
+            let may_purge = secrets_off && !dry && !auto && sys::surely_not_encrypted(&kit_s);
             // The kit folder is never created here: it already exists, because the marker is inside it.
             out.line("");
             out.line(format!("{}{}{}", tr!("upd.kit", kit_s), if enc { format!("  {}", tr!("upd.kit.enc")) } else { String::new() }, if dry { format!("   {}", tr!("upd.dry")) } else { String::new() }));
@@ -613,12 +628,14 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
             let mut rows: Vec<String> = vec![];
             let mut log_errs: Vec<String> = vec![];
 
-            if secrets_off && !dry {
+            if may_purge {
                 let removed = purge_secrets(kit, &items, out, &mut log_errs);
                 total.errors += log_errs.len() as u64;
                 if removed > 0 {
                     jr(&format!("secrets removed from {}: {}", place, removed));
                 }
+            } else if secrets_off && !dry && items.iter().any(|m| (m.secret || !m.secret_files.is_empty()) && crate::settings::dest_problem(&m.dest).is_none() && kit.join(&m.dest).exists()) {
+                out.line(tr!("upd.secrets.kept"));
             }
 
             // First look at everything, so the window knows how much there is to copy.
@@ -681,6 +698,12 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                 let r = format!("{} {}", job.name, tr!("upd.row", format!("{:>6}", st.copied), format!("{:>9}", fmt_size(st.bytes)), format!("{:>5}", st.versioned), st.errors));
                 out.line(r.clone());
                 rows.push(r);
+                if st.held > 0 {
+                    out.line(tr!("upd.held", job.title, st.held));
+                }
+                if ctl.place_lost() {
+                    break;
+                }
                 if st.cleaned > 0 {
                     out.line(tr!("upd.cleaned", st.cleaned));
                 }
@@ -690,6 +713,15 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
             }
             append_log(&log, &log_errs);
 
+            // The disk was unplugged or swapped meanwhile: nothing more is written there.
+            if ctl.place_lost() || !ctl.place_ok() {
+                let text = tr!("upd.place.lost", place);
+                out.line(text.clone());
+                jr(&format!("update: {}", text));
+                any_err += 1;
+                toast.push(text);
+                continue;
+            }
             if total.stopped || ctl.stopped() {
                 out.line(tr!("upd.stopped"));
                 jr("update: stopped on request");
@@ -702,10 +734,18 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                 if let Some(h) = collector.take() {
                     collected = h.join().ok();
                 }
-                save_inventory(&s, kit, enc, &inv_dir, collected.clone().unwrap_or_default(), out);
+                save_inventory(&s, kit, enc, may_purge, &inv_dir, collected.clone().unwrap_or_default(), out);
             }
             step += 1;
             out.progress(step, steps, &tr!("upd.step.finish"));
+            if !dry && !ctl.place_ok() {
+                let text = tr!("upd.place.lost", place);
+                out.line(text.clone());
+                jr(&format!("update: {}", text));
+                any_err += 1;
+                toast.push(text);
+                continue;
+            }
             if !dry {
                 copy_program_into(kit);
                 prune(kit, s.keep_days());
@@ -849,7 +889,7 @@ mod tests {
         s.secrets_only_encrypted = true;
         let r = crate::testkit::run_job(
             |o| {
-                save_inventory(&s, &kit, false, &lists, vec![], &o);
+                save_inventory(&s, &kit, false, true, &lists, vec![], &o);
                 0
             },
             |_, _| {},

@@ -280,20 +280,59 @@ pub fn com_init() {
     }
 }
 
-/// BitLocker state of a volume without administrator rights - the same value Explorer shows.
-/// Only "protection on" (1) counts; off, suspended, still encrypting or unknown are NOT encrypted.
-pub fn bitlocker_on(root: &str) -> bool {
+/// BitLocker state of a volume without administrator rights - the same value Explorer shows:
+/// 1 protection on, 2 off (a plain disk), other values (suspended, encrypting, decrypting, locked) or None
+/// when Windows does not say.
+fn bitlocker_value(root: &str) -> Option<i32> {
     com_init();
     unsafe {
         let mut key = PROPERTYKEY::default();
         if PSGetPropertyKeyFromName(w!("System.Volume.BitLockerProtection"), &mut key).is_err() {
-            return false;
+            return None;
         }
         let item: windows::core::Result<IShellItem2> = SHCreateItemFromParsingName(&HSTRING::from(root), None);
-        match item {
-            Ok(it) => it.GetInt32(&key).map(|v| v == 1).unwrap_or(false),
-            Err(_) => false,
-        }
+        item.ok()?.GetInt32(&key).ok()
+    }
+}
+/// Only "protection on" (1) counts; off, suspended, still encrypting or unknown are NOT encrypted.
+pub fn bitlocker_on(root: &str) -> bool {
+    bitlocker_value(root) == Some(1)
+}
+/// Secrets are deleted from a kit only when Windows says plainly that its disk has no BitLocker at all:
+/// suspended (for example by Windows Update until the next restart), still encrypting, a network
+/// share or "cannot tell" are never a reason to delete anything.
+pub fn surely_not_encrypted(path: &str) -> bool {
+    #[cfg(test)]
+    if let Some(v) = *ENCRYPTED_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()) {
+        return !v;
+    }
+    match root_of(path) {
+        Some(r) if !r.starts_with(r"\\") => bitlocker_value(&r) == Some(2),
+        _ => false,
+    }
+}
+
+/// Serial number of the volume that holds `path` (it changes when another disk takes the same letter).
+pub fn volume_serial(path: &str) -> Option<u32> {
+    let root = root_of(path)?;
+    let mut serial = 0u32;
+    unsafe { windows::Win32::Storage::FileSystem::GetVolumeInformationW(&HSTRING::from(root.as_str()), None, Some(&mut serial), None, None, None).ok()? };
+    Some(serial)
+}
+
+/// One update of a kit at a time, whichever copy of the program runs it (the installed one, the copy in the
+/// kit, an old version elsewhere): an exclusive, self-deleting lock file inside the kit folder. None when
+/// another run holds it; a kit where the file cannot be made at all is not refused here (its copies would
+/// fail with their own errors).
+pub fn lock_kit(kit: &std::path::Path) -> Option<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match std::fs::OpenOptions::new().write(true).create(true).share_mode(0).attributes(FILE_ATTRIBUTE_HIDDEN).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(kit.join(".rk-lock")) {
+        Ok(f) => Some(Some(f)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => None,
+        Err(_) => Some(None),
     }
 }
 #[cfg(test)]

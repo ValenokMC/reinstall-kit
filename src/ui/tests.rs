@@ -1,0 +1,669 @@
+//! Tests of the window without a window: egui runs its frames on a bare `Context` (no OpenGL, no video
+//! card), and the painted shapes are checked. `Env::headless` keeps every test away from disks, jobs,
+//! marker files and Task Scheduler.
+use super::pages::home::{verdict_kind, VerdictKind};
+use super::*;
+use crate::scan::{Found, InvInfo, ScanResult};
+use eframe::egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
+use std::sync::atomic::AtomicUsize;
+
+const SIZES: [Vec2; 2] = [Vec2::new(980.0, 640.0), Vec2::new(1920.0, 1080.0)];
+const LANGS: [&str; 2] = ["ru", "en"];
+
+// ---- Setup ------------------------------------------------------------------------------
+
+static RESOLVED: AtomicUsize = AtomicUsize::new(0);
+
+/// Stands in for disk::resolve: the place's name says what it is.
+fn fake_resolve(p: &str) -> Place {
+    RESOLVED.fetch_add(1, Ordering::SeqCst);
+    let l = p.to_lowercase();
+    if l.contains("unmarked") {
+        Place::Unmarked(vec![])
+    } else if l.contains("many") {
+        Place::Many(vec![r"E:\".into(), r"F:\".into()])
+    } else if l.contains("offline") {
+        Place::Offline
+    } else {
+        Place::Ready(p.to_string())
+    }
+}
+
+/// A folder of its own in %TEMP%, removed when the test ends.
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let d = std::env::temp_dir().join(format!("rk-ui-test-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        TempDir(d)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn settings(dests: &[&str]) -> Settings {
+    let mut s = Settings::default();
+    s.destinations = dests.iter().map(|d| Dest { path: d.to_string() }).collect();
+    s.items = vec![
+        Item { id: "documents".into(), group: "personal".into(), title: "Документы".into(), path: r"%USERPROFILE%\Documents".into(), dest: r"files\documents".into(), enabled: true, ..Default::default() },
+        Item { id: "custom:C:\\Work\\Проект".into(), group: "custom".into(), title: "Проект".into(), path: r"C:\Work\Проект".into(), dest: r"files\folders\Проект".into(), enabled: true, ..Default::default() },
+    ];
+    s.inventory.programs = true;
+    s
+}
+
+fn drive(root: &str, label: &str) -> sys::Drive {
+    sys::Drive { root: root.into(), label: label.into(), free: 3_200_000_000_000, total: 8_000_000_000_000, removable: true, enc: false, system: false }
+}
+
+fn place(configured: &str, place: Place, hours_ago: Option<u64>) -> PlaceInfo {
+    let updated = hours_ago.map(|h| SystemTime::now() - Duration::from_secs(h * 3600));
+    let root = configured.get(..3).unwrap_or("H:\\").to_string();
+    PlaceInfo { configured: configured.into(), place, updated, drive: Some(drive(&root, "Backup")) }
+}
+
+fn places(list: Vec<PlaceInfo>) -> Places {
+    Places {
+        kit: list.iter().find_map(|p| match &p.place {
+            Place::Ready(r) => Some((format!(r"{}\ReinstallKit", r.trim_end_matches('\\')), p.updated)),
+            _ => None,
+        }),
+        list,
+        drives: vec![sys::Drive { system: true, enc: true, removable: false, ..drive(r"C:\", "System") }, drive(r"H:\", "Backup"), drive(r"I:\", "Flash")],
+        marked: vec![r"H:\".into()],
+    }
+}
+
+fn scan() -> ScanResult {
+    let found = |id: &str, group: &str, title: &str, full: &str, bytes: u64| Found {
+        item: Item { id: id.into(), group: group.into(), title: title.into(), path: full.into(), dest: format!(r"files\{}", id), enabled: true, ..Default::default() },
+        full: full.into(),
+        bytes,
+        partial: false,
+        def: true,
+        count: 1,
+        gone: false,
+    };
+    ScanResult {
+        items: vec![
+            found("documents", "personal", "Документы", r"C:\Users\user\Documents", 12_000_000_000),
+            found("desktop", "personal", "Рабочий стол", r"C:\Users\user\Desktop", 300_000_000),
+            found("vscode", "editors", "Visual Studio Code", r"C:\Users\user\AppData\Roaming\Code\User", 4_000_000),
+            found("ssh", "secrets", "SSH keys", r"C:\Users\user\.ssh", 20_000),
+        ],
+        inventory: vec![
+            InvInfo { id: "programs".into(), available: true, def: true, note: String::new() },
+            InvInfo { id: "wifi".into(), available: true, def: false, note: String::new() },
+            InvInfo { id: "wsl".into(), available: false, def: false, note: "WSL is not installed".into() },
+        ],
+        drives: vec![],
+        projects_inside: 3,
+        elevated: false,
+    }
+}
+
+fn new_ctx() -> egui::Context {
+    let ctx = egui::Context::default();
+    theme::setup_fonts(&ctx);
+    ctx
+}
+
+fn app_with(ctx: &egui::Context, s: Result<Option<Settings>, String>, own_kit: Option<&str>, file: PathBuf) -> App {
+    let st = Start {
+        args: vec![],
+        gfx: Gfx { glass: false, safe: false, after_crash: false },
+        hwnd: None,
+        settings: s,
+        own_kit: own_kit.map(|k| k.to_string()),
+        light_sys: true,
+        transparency: false,
+        env: Env { headless: true, settings_file: file, scheduler: false, resolve: fake_resolve },
+    };
+    App::with(ctx.clone(), st)
+}
+fn app(ctx: &egui::Context, s: Option<Settings>) -> App {
+    let mut a = app_with(ctx, Ok(s), None, std::env::temp_dir().join("rk-ui-test-never-written.json"));
+    a.first_frame = false;
+    a
+}
+
+// ---- Frames and what they painted --------------------------------------------------------
+
+fn frame(ctx: &egui::Context, a: &mut App, size: Vec2, events: Vec<Event>) -> FullOutput {
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+    ctx.run(input, |c| a.frame(c))
+}
+/// A few frames, so sizes measured in one frame are used in the next.
+fn settle(ctx: &egui::Context, a: &mut App, size: Vec2) -> FullOutput {
+    frame(ctx, a, size, vec![]);
+    frame(ctx, a, size, vec![]);
+    frame(ctx, a, size, vec![])
+}
+fn key(k: Key) -> Vec<Event> {
+    vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }, Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]
+}
+fn click_at(p: Pos2) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(p),
+        Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ]
+}
+
+#[derive(Debug, Clone)]
+struct Txt {
+    text: String,
+    rect: Rect,
+    clip: Rect,
+    elided: bool,
+    mono: bool,
+}
+fn texts(out: &FullOutput) -> Vec<Txt> {
+    fn walk(s: &Shape, clip: Rect, v: &mut Vec<Txt>) {
+        match s {
+            Shape::Vec(list) => list.iter().for_each(|x| walk(x, clip, v)),
+            Shape::Text(t) => {
+                let mono = t.galley.job.sections.first().map(|s| s.format.font_id.family == egui::FontFamily::Monospace).unwrap_or(false);
+                v.push(Txt { text: t.galley.text().to_string(), rect: t.galley.rect.translate(t.pos.to_vec2()), clip, elided: t.galley.elided, mono })
+            }
+            _ => {}
+        }
+    }
+    let mut v = vec![];
+    for c in &out.shapes {
+        walk(&c.shape, c.clip_rect, &mut v);
+    }
+    v
+}
+fn inside(r: Rect, outer: Rect) -> bool {
+    r.min.x >= outer.min.x - 1.0 && r.min.y >= outer.min.y - 1.0 && r.max.x <= outer.max.x + 1.0 && r.max.y <= outer.max.y + 1.0
+}
+/// The text is painted whole (not cut with "…"), fully visible and inside the window. Returns its rect.
+fn visible(out: &FullOutput, screen: Vec2, label: &str, what: &str) -> Rect {
+    let all = texts(out);
+    let screen = Rect::from_min_size(Pos2::ZERO, screen);
+    let found: Vec<&Txt> = all.iter().filter(|t| t.text == label).collect();
+    if found.is_empty() {
+        let seen: Vec<&str> = all.iter().map(|t| t.text.as_str()).collect();
+        panic!("{what}: «{label}» is not painted at {screen:?}; painted: {seen:?}");
+    }
+    let ok = found.iter().find(|t| !t.elided && inside(t.rect, screen) && inside(t.rect, t.clip));
+    assert!(ok.is_some(), "{what}: «{label}» is cut or outside the window at {screen:?}: {found:?}");
+    ok.unwrap().rect
+}
+
+/// What holds for every screen: egui saw no clashing ids, and no ordinary text runs out of its
+/// panel to the right (long paths are cut with "…" on purpose, the log scrolls sideways).
+fn general_checks(out: &FullOutput, size: Vec2, what: &str) {
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    let all = texts(out);
+    assert!(all.len() >= 8, "{what}: almost nothing painted ({} texts)", all.len());
+    for t in all {
+        assert!(!t.text.contains("Double use of") && !t.text.contains("First use of") && !t.text.contains("Second use of"), "{what}: id clash: {}", t.text);
+        let shown = t.rect.intersect(t.clip);
+        if t.mono || shown.height() <= 0.0 || shown.width() <= 0.0 {
+            continue;
+        }
+        assert!(t.rect.max.x <= t.clip.max.x + 1.0 && t.rect.max.x <= screen.max.x + 1.0, "{what} at {size:?}: «{}» runs out to the right ({:?}, clip {:?})", t.text, t.rect, t.clip);
+    }
+}
+
+// ---- Every screen, in both themes, both sizes, both languages ------------------------------
+
+/// One screen: how to get there, then which texts must be visible on it.
+struct Screen {
+    name: &'static str,
+    make: fn(&egui::Context) -> App,
+    keys: fn(&App) -> Vec<String>,
+}
+
+fn home_with(ctx: &egui::Context, list: Vec<PlaceInfo>) -> App {
+    let dests: Vec<String> = list.iter().map(|p| p.configured.clone()).collect();
+    let refs: Vec<&str> = dests.iter().map(|s| s.as_str()).collect();
+    let mut a = app(ctx, Some(settings(&refs)));
+    a.places = Some(places(list));
+    a
+}
+fn home_keys(_: &App) -> Vec<String> {
+    vec![tr!("ui.update"), tr!("main.check.h"), tr!("ui.nav.home"), tr!("ui.nav.settings")]
+}
+fn running(ctx: &egui::Context, bytes: bool) -> App {
+    let mut a = home_with(ctx, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(3))]);
+    a.start_update();
+    let tx = a.fake_tx.clone().unwrap();
+    tx.send(Msg::Line("ПАПКИ".into())).unwrap();
+    tx.send(Msg::Line(r"  Документы → H:\ReinstallKit\files\documents".into())).unwrap();
+    tx.send(Msg::Progress(2, 5, "Документы".into())).unwrap();
+    if bytes {
+        tx.send(Msg::Bytes(5_400_000_000, 12_800_000_000)).unwrap();
+    }
+    a
+}
+fn finished(ctx: &egui::Context, code: i32) -> App {
+    let mut a = running(ctx, true);
+    let tx = a.fake_tx.clone().unwrap();
+    tx.send(Msg::Line(format!("{} 2", tr!("upd.total")))).unwrap();
+    tx.send(Msg::Done(code)).unwrap();
+    a.poll();
+    a
+}
+fn wizard(ctx: &egui::Context, step: u8) -> App {
+    let mut a = app_with(ctx, Ok(None), None, std::env::temp_dir().join("rk-ui-test-never-written.json"));
+    a.last_scan = Some(scan());
+    a.places = Some(places(vec![]));
+    a.wizard = Some(step);
+    a.first_frame = false;
+    a.ensure_draft();
+    if step > 1 {
+        if let Some(d) = &mut a.draft {
+            d.dest1 = r"H:\".into();
+        }
+    }
+    a
+}
+fn editing(ctx: &egui::Context, page: Page) -> App {
+    let mut a = home_with(ctx, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(3))]);
+    a.last_scan = Some(scan());
+    a.go(page);
+    a
+}
+fn restore(ctx: &egui::Context) -> App {
+    let mut a = home_with(ctx, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(3))]);
+    a.go(Page::Restore);
+    a
+}
+fn restored(ctx: &egui::Context, code: i32) -> App {
+    let mut a = restore(ctx);
+    a.start_restore(false);
+    let tx = a.fake_tx.clone().unwrap();
+    for l in ["ПАПКИ", "  [ок]  Документы", "  [!!]  Проект: нет доступа"] {
+        tx.send(Msg::Line(l.into())).unwrap();
+    }
+    tx.send(Msg::Done(code)).unwrap();
+    a.poll();
+    a
+}
+fn with_modal(mut a: App, m: Modal) -> App {
+    a.open_modal(m);
+    a
+}
+
+fn screens() -> Vec<Screen> {
+    vec![
+        Screen { name: "home: bad settings", make: |c| {
+            let mut a = app_with(c, Err("expected value at line 3 column 5".into()), None, std::env::temp_dir().join("x.json"));
+            a.first_frame = false;
+            a
+        }, keys: |_| vec![tr!("ui.bad.t")] },
+        Screen { name: "home: not set up", make: |c| app(c, None), keys: |_| vec![tr!("st.none.t"), tr!("main.setup.h")] },
+        Screen { name: "home: checking", make: |c| app(c, Some(settings(&[r"H:\"]))), keys: |_| vec![tr!("ui.v.checking")] },
+        Screen { name: "home: no places", make: |c| home_with(c, vec![]), keys: |_| vec![tr!("st.none.t")] },
+        Screen { name: "home: unmarked", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(1)), place(r"I:\", Place::Unmarked(vec![]), None)]), keys: |_| vec![tr!("ui.v.nomark.t"), tr!("ui.mark.btn")] },
+        Screen { name: "home: many", make: |c| home_with(c, vec![place(r"H:\", Place::Many(vec![r"E:\".into(), r"F:\".into()]), None)]), keys: |_| vec![tr!("ui.v.nomark.t")] },
+        Screen { name: "home: all offline", make: |c| home_with(c, vec![place(r"H:\", Place::Offline, None)]), keys: |_| vec![tr!("ui.v.offline.all.t")] },
+        Screen { name: "home: one offline", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(1)), place(r"I:\", Place::Offline, None)]), keys: |_| vec![tr!("ui.v.attention"), tr!("ui.update")] },
+        Screen { name: "home: stale", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(24 * 5))]), keys: |_| vec![tr!("st.stale.t"), tr!("ui.update")] },
+        Screen { name: "home: new", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), None)]), keys: |_| vec![tr!("ui.v.new.t"), tr!("ui.update")] },
+        Screen { name: "home: ok", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2)), place(r"I:\", Place::Ready(r"I:\".into()), Some(3))]), keys: home_keys },
+        Screen { name: "update running (steps)", make: |c| running(c, false), keys: |_| vec![tr!("ui.run.stop")] },
+        Screen { name: "update running (bytes)", make: |c| running(c, true), keys: |_| vec![tr!("ui.run.stop")] },
+        Screen { name: "update stopping", make: |c| {
+            let mut a = running(c, true);
+            a.stop_job();
+            a
+        }, keys: |_| vec![tr!("ui.run.stopping")] },
+        Screen { name: "update done", make: |c| finished(c, 0), keys: |_| vec![tr!("ui.done")] },
+        Screen { name: "update failed", make: |c| finished(c, 1), keys: |_| vec![tr!("ui.done")] },
+        Screen { name: "update stopped", make: |c| finished(c, 4), keys: |_| vec![tr!("ui.done")] },
+        Screen { name: "check result", make: |c| {
+            let mut a = home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
+            a.start_check();
+            let tx = a.fake_tx.clone().unwrap();
+            for l in ["ПАПКИ", "  [ок]  Документы", "  [!!]  Проект: папки нет", "        проверьте путь", "АВТОМАТИКА", "  [ок]  Задача в Планировщике"] {
+                tx.send(Msg::Line(l.into())).unwrap();
+            }
+            tx.send(Msg::Done(1)).unwrap();
+            a.poll();
+            a
+        }, keys: |_| vec![tr!("ui.done")] },
+        Screen { name: "wizard 1 (where)", make: |c| wizard(c, 1), keys: |_| vec![tr!("ui.next")] },
+        Screen { name: "wizard 2 (what)", make: |c| wizard(c, 2), keys: |_| vec![tr!("ui.next"), tr!("ui.back")] },
+        Screen { name: "wizard 3 (when)", make: |c| wizard(c, 3), keys: |_| vec![tr!("ui.back")] },
+        Screen { name: "what", make: |c| editing(c, Page::What), keys: |_| vec![tr!("ui.nav.what")] },
+        Screen { name: "what (unsaved)", make: |c| {
+            let mut a = editing(c, Page::What);
+            a.dirty = true;
+            a
+        }, keys: |_| vec![tr!("ui.unsaved"), tr!("wiz.cancel")] },
+        Screen { name: "where", make: |c| editing(c, Page::Where), keys: |_| vec![tr!("ui.nav.where")] },
+        Screen { name: "when", make: |c| editing(c, Page::When), keys: |_| vec![tr!("ui.nav.when")] },
+        Screen { name: "restore", make: restore, keys: |_| vec![tr!("rst.dlg.dry"), tr!("ui.rst.real")] },
+        Screen { name: "restore dry result", make: |c| {
+            let mut a = restore(c);
+            a.start_restore(true);
+            let tx = a.fake_tx.clone().unwrap();
+            for l in ["Набор: H:\\ReinstallKit", "ПАПКИ", "  Документы → C:\\Users\\user\\Documents", "ПРОГРАММЫ", "  winget install Git.Git"] {
+                tx.send(Msg::Line(l.into())).unwrap();
+            }
+            tx.send(Msg::Done(0)).unwrap();
+            a.poll();
+            a
+        }, keys: |_| vec![tr!("ui.close")] },
+        Screen { name: "restore done", make: |c| restored(c, 0), keys: |_| vec![tr!("ui.rst.done"), tr!("ui.close")] },
+        Screen { name: "restore with problems", make: |c| restored(c, 1), keys: |_| vec![tr!("ui.rst.done.warn")] },
+        Screen { name: "restore stopped", make: |c| restored(c, 4), keys: |_| vec![tr!("ui.rst.stopped")] },
+        Screen { name: "restore running", make: |c| {
+            let mut a = restore(c);
+            a.start_restore(false);
+            a.fake_tx.clone().unwrap().send(Msg::Progress(1, 4, "Папки".into())).unwrap();
+            a
+        }, keys: |_| vec![tr!("ui.run.stop")] },
+        Screen { name: "kit mode", make: |c| app_with(c, Ok(None), Some(r"H:\ReinstallKit"), std::env::temp_dir().join("x.json")), keys: |_| vec![tr!("rst.dlg.dry")] },
+        Screen { name: "settings", make: |c| {
+            let mut a = home_with(c, vec![]);
+            a.go(Page::Settings);
+            a
+        }, keys: |_| vec![tr!("ui.set.auto"), tr!("ui.set.glass"), "English".into()] },
+        Screen { name: "modal: mark", make: |c| with_modal(home_with(c, vec![]), Modal::Mark { place: r"I:\".into(), info: "8 ТБ".into(), found: vec![] }), keys: |_| vec![tr!("ui.mark.do"), tr!("wiz.cancel")] },
+        Screen { name: "modal: error", make: |c| with_modal(home_with(c, vec![]), Modal::Error { title: tr!("ui.err.save.t"), text: "Access is denied. (os error 5)".into() }), keys: |_| vec![tr!("ui.ok")] },
+        Screen { name: "modal: restore", make: |c| with_modal(restore(c), Modal::Restore { ack: false }), keys: |_| vec![tr!("rst.dlg.real"), tr!("wiz.cancel")] },
+        Screen { name: "modal: close", make: |c| with_modal(running(c, true), Modal::Close), keys: |_| vec![tr!("ui.close.keep"), tr!("ui.close.stop")] },
+        Screen { name: "toast", make: |c| {
+            let mut a = home_with(c, vec![]);
+            a.toast(tr!("ui.gfx.crash"));
+            a
+        }, keys: |_| vec![tr!("ui.gfx.crash")] },
+    ]
+}
+
+#[test]
+fn every_screen_renders_in_both_themes_sizes_and_languages() {
+    let _l = crate::lang::test_lock();
+    for lang in LANGS {
+        crate::lang::init(lang);
+        for sc in screens() {
+            let ctx = new_ctx();
+            let mut a = (sc.make)(&ctx);
+            for theme in ["dark", "light"] {
+                a.theme_pref = theme.into();
+                a.apply_theme();
+                assert_eq!(a.th.dark, theme == "dark");
+                for size in SIZES {
+                    let what = format!("{} [{lang}, {theme}]", sc.name);
+                    let out = settle(&ctx, &mut a, size);
+                    general_checks(&out, size, &what);
+                    for k in (sc.keys)(&a) {
+                        visible(&out, size, &k, &what);
+                    }
+                }
+            }
+        }
+    }
+    crate::lang::init("ru");
+}
+
+// ---- Clicks and keys -------------------------------------------------------------------------
+
+#[test]
+fn modal_keys_escape_and_enter() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let ctx = new_ctx();
+    let size = SIZES[0];
+
+    // Esc closes the error message, but not in the frame that opened it.
+    let mut a = with_modal(home_with(&ctx, vec![]), Modal::Error { title: "t".into(), text: "x".into() });
+    frame(&ctx, &mut a, size, key(Key::Escape));
+    assert!(a.modal.is_some(), "Esc in the opening frame belongs to whatever opened the dialog");
+    frame(&ctx, &mut a, size, key(Key::Escape));
+    assert!(a.modal.is_none());
+
+    // Enter presses the focused button: OK.
+    let mut a = with_modal(home_with(&ctx, vec![]), Modal::Error { title: "t".into(), text: "x".into() });
+    frame(&ctx, &mut a, size, vec![]);
+    frame(&ctx, &mut a, size, key(Key::Enter));
+    assert!(a.modal.is_none(), "Enter closes the message");
+
+    // The marker dialog starts on "Cancel": Enter cancels and marks nothing.
+    let mut a = home_with(&ctx, vec![]);
+    a.saving = Some(Saving { checks: vec![(r"I:\unmarked".into(), Place::Unmarked(vec![]))], done: vec![] });
+    a.open_modal(Modal::Mark { place: r"I:\unmarked".into(), info: String::new(), found: vec![] });
+    frame(&ctx, &mut a, size, vec![]);
+    frame(&ctx, &mut a, size, key(Key::Enter));
+    assert!(a.modal.is_none() && a.saving.is_none(), "Enter on the marker dialog cancels the save");
+
+    // Restore confirmation: Esc and Enter both stay on the safe side; nothing starts.
+    let mut a = with_modal(restore(&ctx), Modal::Restore { ack: false });
+    frame(&ctx, &mut a, size, vec![]);
+    frame(&ctx, &mut a, size, key(Key::Enter));
+    assert!(a.modal.is_none() && a.job.is_none(), "Enter = Cancel, no restore");
+    let mut a = with_modal(restore(&ctx), Modal::Restore { ack: true });
+    frame(&ctx, &mut a, size, vec![]);
+    frame(&ctx, &mut a, size, key(Key::Escape));
+    assert!(a.modal.is_none() && a.job.is_none(), "Esc = Cancel, no restore");
+
+    // "Restore" is greyed out until "I understand" is ticked.
+    let mut a = with_modal(restore(&ctx), Modal::Restore { ack: false });
+    let out = settle(&ctx, &mut a, size);
+    let r = visible(&out, size, &tr!("rst.dlg.real"), "restore dialog");
+    frame(&ctx, &mut a, size, click_at(r.center()));
+    frame(&ctx, &mut a, size, vec![]);
+    assert!(a.job.is_none(), "a greyed-out Restore does nothing");
+
+    // Closing while a job runs: Esc keeps working, "Stop and close" asks the job to stop.
+    let mut a = with_modal(running(&ctx, true), Modal::Close);
+    frame(&ctx, &mut a, size, vec![]);
+    frame(&ctx, &mut a, size, key(Key::Escape));
+    assert!(a.modal.is_none() && a.job.as_ref().map(|j| !j.stopping).unwrap_or(false), "Esc = keep working");
+    let mut a = with_modal(running(&ctx, true), Modal::Close);
+    let out = settle(&ctx, &mut a, size);
+    let r = visible(&out, size, &tr!("ui.close.stop"), "close dialog");
+    frame(&ctx, &mut a, size, click_at(r.center()));
+    assert!(a.closing && a.job.as_ref().map(|j| j.stopping && j.stop.load(Ordering::Relaxed)).unwrap_or(false));
+}
+
+#[test]
+fn tab_moves_the_focus_and_space_presses() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let ctx = new_ctx();
+    let size = SIZES[1];
+    let mut a = home_with(&ctx, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
+    settle(&ctx, &mut a, size);
+    // Tab until the focus reaches "Update now", then Space presses it.
+    for _ in 0..30 {
+        frame(&ctx, &mut a, size, key(Key::Tab));
+        if a.job.is_some() {
+            break;
+        }
+        frame(&ctx, &mut a, size, key(Key::Space));
+        if a.job.is_some() {
+            break;
+        }
+        // Space on something else (a nav item) may have changed the page: go back home.
+        a.page = Page::Home;
+    }
+    assert!(a.job.as_ref().map(|j| j.kind == JobKind::Update).unwrap_or(false), "Tab reaches Update now and Space presses it");
+}
+
+#[test]
+fn save_runs_once_on_a_double_click_and_never_touches_the_scheduler() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let dir = TempDir::new("save");
+    let file = dir.0.join("settings.json");
+    let ctx = new_ctx();
+    let mut s = settings(&[r"H:\"]);
+    s.schedule.enabled = true;
+    let mut a = app_with(&ctx, Ok(Some(s)), None, file.clone());
+    a.first_frame = false;
+    a.places = Some(places(vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]));
+    a.last_scan = Some(scan());
+    a.go(Page::When);
+    a.dirty = true;
+    RESOLVED.store(0, Ordering::SeqCst);
+    a.save();
+    a.save(); // the second click while the first is still checking the disks
+    assert_eq!(RESOLVED.load(Ordering::SeqCst), 1, "one check per place, not two");
+    frame(&ctx, &mut a, SIZES[0], vec![]);
+    assert!(!a.busy_saving() && !a.dirty, "saved");
+    let back = Settings::load(&file).expect("written to the test file");
+    assert_eq!(back.dests(), vec![r"H:\".to_string()]);
+    // env.scheduler is false here; with it the real window would have registered the task.
+    assert!(!a.env.scheduler);
+
+    // An unmarked disk: the dialog comes, and a save while it is open does nothing more.
+    let mut a = app_with(&ctx, Ok(Some(settings(&[r"I:\unmarked"]))), None, file.clone());
+    a.first_frame = false;
+    a.places = Some(places(vec![]));
+    a.last_scan = Some(scan());
+    a.go(Page::Where);
+    RESOLVED.store(0, Ordering::SeqCst);
+    a.save();
+    frame(&ctx, &mut a, SIZES[0], vec![]);
+    assert!(matches!(a.modal, Some(Modal::Mark { .. })));
+    a.save();
+    assert_eq!(RESOLVED.load(Ordering::SeqCst), 1);
+
+    // Unreadable settings.json is never overwritten.
+    std::fs::write(&file, "{ broken").unwrap();
+    let mut a = app_with(&ctx, Err("broken".into()), None, file.clone());
+    a.first_frame = false;
+    a.draft = None;
+    a.ensure_draft();
+    a.save();
+    a.save_pref(|s| s.notify = false);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
+}
+
+#[test]
+fn rk_no_scheduler_switches_the_scheduler_off() {
+    assert!(scheduler_allowed(None));
+    assert!(scheduler_allowed(Some("0")));
+    assert!(scheduler_allowed(Some("")));
+    assert!(!scheduler_allowed(Some("1")));
+    assert!(!scheduler_allowed(Some(" 1 ")));
+}
+
+// ---- Logic -----------------------------------------------------------------------------------
+
+#[test]
+fn theme_choice() {
+    assert!(!is_dark("light", false));
+    assert!(is_dark("dark", true));
+    assert!(is_dark("auto", false));
+    assert!(!is_dark("auto", true));
+    assert!(!is_dark("", true), "unknown = auto");
+    let ctx = egui::Context::default();
+    let mut a = app(&ctx, None);
+    for (pref, light, dark) in [("auto", true, false), ("auto", false, true), ("light", false, false), ("dark", true, true)] {
+        a.theme_pref = pref.into();
+        a.light_sys = light;
+        a.apply_theme();
+        assert_eq!(a.th.dark, dark, "{pref} with Windows light = {light}");
+        assert_eq!(ctx.style().visuals.dark_mode, dark);
+    }
+}
+
+#[test]
+fn verdict_is_the_worst_of_all_places() {
+    let now = SystemTime::now();
+    let h = |n: u64| Some(now - Duration::from_secs(n * 3600));
+    let ready = Place::Ready(r"H:\".into());
+    let ready2 = Place::Ready(r"I:\".into());
+    let off = Place::Offline;
+    let unm = Place::Unmarked(vec![]);
+    let many = Place::Many(vec![]);
+    let k = |list: &[(&Place, Option<SystemTime>)]| verdict_kind(false, true, Some(list), now);
+    assert_eq!(verdict_kind(true, true, Some(&[(&ready, h(1))]), now), VerdictKind::BadSettings);
+    assert_eq!(verdict_kind(false, false, None, now), VerdictKind::NotSet);
+    assert_eq!(verdict_kind(false, true, None, now), VerdictKind::Checking);
+    assert_eq!(k(&[]), VerdictKind::NoDest);
+    assert_eq!(k(&[(&ready, h(1))]), VerdictKind::Ok);
+    assert_eq!(k(&[(&ready, h(1)), (&ready2, h(5))]), VerdictKind::Ok);
+    assert_eq!(k(&[(&ready, None)]), VerdictKind::New);
+    assert_eq!(k(&[(&ready, h(1)), (&ready2, h(24 * 3))]), VerdictKind::Stale(1));
+    assert_eq!(k(&[(&ready, h(24 * 3)), (&ready2, None)]), VerdictKind::Stale(0), "old beats never made");
+    assert_eq!(k(&[(&ready, h(1)), (&off, None)]), VerdictKind::Offline(1));
+    assert_eq!(k(&[(&ready, h(24 * 3)), (&off, None)]), VerdictKind::Offline(1), "not connected beats old");
+    assert_eq!(k(&[(&off, None), (&off, None)]), VerdictKind::AllOffline);
+    assert_eq!(k(&[(&ready, h(1)), (&many, None)]), VerdictKind::Many(1));
+    assert_eq!(k(&[(&off, None), (&many, None), (&unm, None)]), VerdictKind::Unmarked(2), "no marker is the worst");
+}
+
+#[test]
+fn safe_graphics() {
+    let s_plain = Settings::default();
+    let s_glass = Settings { glass: true, ..Settings::default() };
+    let s_safe = Settings { glass: true, safe_graphics: true, ..Settings::default() };
+    let args: Vec<String> = vec![];
+    let safe_arg = vec!["--safe-gfx".to_string()];
+    let input = |args, env_safe, settings, flag| GfxInput { args, env_safe, settings, flag, my_pid: 100, windows_build: 26100, transparency: true };
+    let dead = |_| false;
+    let alive = |_| true;
+
+    // Default: an ordinary window, no glass, no safe mode.
+    let g = gfx_decide(&input(&args, None, Some(&s_plain), None), dead);
+    assert!(!g.glass && !g.safe && !g.after_crash);
+    // Glass only when asked for, on Windows 11 22H2+, with transparency effects on.
+    assert!(gfx_decide(&input(&args, None, Some(&s_glass), None), dead).glass);
+    assert!(!gfx_decide(&GfxInput { windows_build: 19045, ..input(&args, None, Some(&s_glass), None) }, dead).glass);
+    assert!(!gfx_decide(&GfxInput { transparency: false, ..input(&args, None, Some(&s_glass), None) }, dead).glass);
+    // Asked for: the key, the environment variable, the settings field.
+    for g in [
+        gfx_decide(&input(&safe_arg, None, Some(&s_glass), None), dead),
+        gfx_decide(&input(&args, Some("1"), Some(&s_glass), None), dead),
+        gfx_decide(&input(&args, None, Some(&s_safe), None), dead),
+    ] {
+        assert!(g.safe && !g.glass && !g.after_crash);
+    }
+    assert!(!gfx_decide(&input(&args, Some("0"), Some(&s_glass), None), dead).safe);
+    // The window flag left by a process that is gone: the last window did not close properly.
+    let g = gfx_decide(&input(&args, None, Some(&s_glass), Some("4242")), dead);
+    assert!(g.after_crash && g.safe && !g.glass);
+    assert!(gfx_decide(&input(&args, None, None, Some("garbage")), dead).after_crash);
+    // ...but not when that window is still open, or when the flag is our own.
+    assert!(!gfx_decide(&input(&args, None, Some(&s_glass), Some("4242")), alive).safe);
+    assert!(!gfx_decide(&input(&args, None, Some(&s_glass), Some("100")), dead).safe);
+    // After a crash the glass setting is switched off for good.
+    let mut s = s_glass.clone();
+    assert!(glass_off_after_crash(&g, Some(&mut s)) && !s.glass);
+    assert!(!glass_off_after_crash(&g, Some(&mut s)), "already off: nothing to save");
+    let calm = Gfx { glass: true, safe: false, after_crash: false };
+    let mut s = s_glass.clone();
+    assert!(!glass_off_after_crash(&calm, Some(&mut s)) && s.glass);
+}
+
+#[test]
+fn safe_graphics_flag_file_round_trip() {
+    // The same steps as run(): the flag is written before the window opens and removed after it closes.
+    let dir = TempDir::new("flag");
+    let flag = dir.0.join("window.flag");
+    let read = || std::fs::read_to_string(&flag).ok();
+    let decide = |text: Option<String>| {
+        let args: Vec<String> = vec![];
+        gfx_decide(&GfxInput { args: &args, env_safe: None, settings: None, flag: text.as_deref(), my_pid: 1, windows_build: 26100, transparency: true }, |_| false)
+    };
+    assert!(!decide(read()).safe, "first start: no flag");
+    std::fs::write(&flag, "777").unwrap(); // a window opened (process 777)...
+    assert!(decide(read()).after_crash, "...and was killed: the next start is safe");
+    std::fs::remove_file(&flag).unwrap(); // a window that closed properly removes it
+    assert!(!decide(read()).safe);
+}
+
+#[test]
+fn places_names_and_plurals() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    assert_eq!(place_name(r"H:\", Some(&drive(r"H:\", "Backup"))), "Backup (H:)");
+    assert_eq!(place_name(r"H:\Copies\", None), r"H:\Copies");
+    assert_eq!(plural(1, "ui.pl.day"), format!("1 {}", lang::t("ui.pl.day").split('|').next().unwrap()));
+    assert_eq!(plural(22, "ui.pl.day"), format!("22 {}", lang::t("ui.pl.day").split('|').nth(1).unwrap()));
+    assert_eq!(plural(11, "ui.pl.day"), format!("11 {}", lang::t("ui.pl.day").split('|').nth(2).unwrap()));
+    assert_eq!(cap("ок"), "Ок");
+    assert!(pages::is_heading("ПАПКИ") && !pages::is_heading("  [ок]  Документы") && !pages::is_heading("Набор: H:\\"));
+}

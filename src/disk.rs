@@ -165,7 +165,9 @@ fn decide((marked, unmarked): (Vec<String>, Vec<String>), configured_drive_there
 }
 
 /// The place as it is now when it can be found by its marker, otherwise as written in settings.
-/// For showing and for reading only: never use it to decide where to write.
+/// For showing and for reading only: never use it to decide where to write. (The window resolves places
+/// in the background itself, so only the tests use it now.)
+#[cfg(test)]
 pub fn current(path: &str) -> String {
     match resolve(path) {
         Place::Ready(p) => p,

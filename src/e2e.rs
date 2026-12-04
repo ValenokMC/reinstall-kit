@@ -724,7 +724,7 @@ fn keys_used_in_sources() -> std::collections::BTreeSet<String> {
             while let Some(i) = rest.find(pat) {
                 rest = &rest[i + pat.len()..];
                 let key: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_').collect();
-                if key.contains('.') && rest[key.len()..].starts_with('"') {
+                if key.contains('.') && key.chars().any(|c| c.is_ascii_alphabetic()) && rest[key.len()..].starts_with('"') {
                     keys.insert(key);
                 }
             }

@@ -105,6 +105,15 @@ pub struct Settings {
     pub help: String,
     pub version: u32,
     pub language: String,
+    /// "auto" (as in Windows), "light" or "dark".
+    #[serde(default)]
+    pub theme: String,
+    /// "Transparency effects": the Windows 11 frosted glass under the window. Off unless switched on;
+    /// takes effect at the next start.
+    pub glass: bool,
+    /// Safe graphics: no transparency and no window effects at all, for a video driver that trips over them.
+    #[serde(skip_serializing_if = "is_false")]
+    pub safe_graphics: bool,
     pub destinations: Vec<Dest>,
     pub secrets_only_encrypted: bool,
     pub keep_versions_days: u32,
@@ -125,6 +134,9 @@ impl Default for Settings {
                 .into(),
             version: 1,
             language: "auto".into(),
+            theme: "auto".into(),
+            glass: false,
+            safe_graphics: false,
             destinations: vec![],
             secrets_only_encrypted: true,
             keep_versions_days: 30,
@@ -522,5 +534,15 @@ mod tests {
         assert_eq!(catalog().len(), builtin.len());
         // the settings path follows the program's folder
         assert_eq!(settings_path(), sb.app.join("settings.json"));
+    }
+
+    #[test]
+    fn graphics_fields_default_off() {
+        let s: Settings = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#).unwrap();
+        assert!(!s.glass && !s.safe_graphics);
+        let text = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(text.contains("\"glass\":false") && !text.contains("safeGraphics"));
+        let s: Settings = serde_json::from_str(r#"{"safeGraphics":true}"#).unwrap();
+        assert!(s.safe_graphics);
     }
 }

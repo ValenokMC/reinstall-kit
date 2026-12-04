@@ -23,7 +23,10 @@ After the reinstall you open the kit, press one button, and the computer becomes
   Previous versions of changed and deleted files are kept for 30 days (you choose the number)
   and are then removed, so nothing piles up.
 - **Updates itself every day** and shows a short "copy is made" notification.
-- **Checks itself.** The Check button changes nothing and prints plain lines: `[ok]` or `[!!]`.
+- **Checks itself.** The Check button changes nothing and shows whether all is well and what to fix.
+- **Stays out of the way.** Small files are copied by several threads, but the scheduled run uses low priority
+  and at most 2 threads; the idle window costs almost no CPU or GPU.
+- **Light and dark theme** - or "As in Windows", which follows the system theme.
 - **Restores.** Puts folders back where they were, installs programs from the list with winget,
   brings back program settings, editor extensions, packages, schedules and startup shortcuts.
   "Just show" mode lists everything it would do without changing anything.
@@ -33,8 +36,9 @@ After the reinstall you open the kit, press one button, and the computer becomes
 
 1. Download `ReinstallKit-setup.exe` from the [Releases](../../releases) page and run it.
    Administrator rights are not needed: the program is installed for the current user.
-2. The program opens and scans the computer. Tick what to save, choose where, press **Save settings**.
-3. Press **Update the kit** once. After that it updates itself every day.
+2. The program opens and walks you through three steps: **Where** (click a disk card), **What** (the program
+   has already ticked what it recommends) and **When**. Press **Save settings**.
+3. Press **Update now** once. After that the kit updates itself every day.
 
 Windows may show a "Windows protected your PC" warning because the installer is not signed.
 Press *More info → Run anyway*, or build the program yourself (see below).
@@ -45,7 +49,7 @@ Requirements: Windows 10 or 11, 64-bit. Nothing else has to be installed.
 
 1. Open the drive with the copy and the `ReinstallKit` folder on it.
 2. Run `Open Reinstall Kit.cmd` - the kit carries its own copy of the program.
-3. Press **Restore after reinstalling**, then **Just show** to see the plan, then **Restore**.
+3. Press **Restore on this computer**: first **Just show** to see the plan, then **Restore…** and confirm.
 
 Program settings are restored best when the programs are already installed, so if something
 was not there yet, simply run Restore again later - what is already done is skipped.
@@ -72,7 +76,7 @@ any file out by hand, without the program.
 ## Settings file
 
 All settings live in one readable file, `settings.json`, next to the program
-(by default `%LOCALAPPDATA%\Programs\ReinstallKit`). The **Set up** button rewrites it,
+(by default `%LOCALAPPDATA%\Programs\ReinstallKit`). Saving settings in the window rewrites it,
 and you can edit it by hand:
 
 | Key | Meaning |
@@ -82,6 +86,9 @@ and you can edit it by hand:
 | `keepVersionsDays` | How many days previous versions of files are kept. |
 | `copyThreads` | How many files are copied side by side (small ones; default 4, `1` = one by one). The upper limit: on a stick, a hard disk or an unknown disk the program uses at most 2, on a network share 1, and the scheduled run at most 2 at low priority. See `docs/perf.md`. |
 | `schedule` | `enabled` and `time` of the daily update. |
+| `theme` | `auto` (as in Windows), `light` or `dark`. |
+| `glass` | `true` - real Windows 11 transparency under the window (Settings -> Transparency effects). Off by default. |
+| `safeGraphics` | `true` - the window always without transparency or effects (see "Safe graphics mode" below). |
 | `notify` | Show the notification after an automatic update. |
 | `excludeAlways` | Patterns skipped in personal, project and own folders (`node_modules`, `venv`…). |
 | `inventory` | Which lists to save: programs, extensions, packages, tasks, startup, wsl, wifi, drivers. |
@@ -91,8 +98,8 @@ and you can edit it by hand:
 connect another disk the letter written in `settings.json` may belong to somebody else's disk. Reinstall Kit
 therefore copies only to a place that has the hidden marker file `.reinstallkit-disk` inside its `ReinstallKit`
 folder, wherever the disk's letter is now (a changed letter is shown in the log and fixed in the settings
-the next time you press **Save settings**). No marker, or the marker on two disks: nothing is copied and no
-folder is created. The marker is written only by you: **Set up -> Save settings** asks about each disk that has
+the next time settings are saved). No marker, or the marker on two disks: nothing is copied and no
+folder is created. The marker is written only by you: saving settings asks (with Cancel as the default) about each disk that has
 none, or run `ReinstallKit.exe --mark G:\Backups`. This matters most for the automatic run that starts whenever
 a drive is connected: it can never fill a disk you did not choose.
 
@@ -101,7 +108,7 @@ Skip patterns: `/logs/**` counts from the top of the folder, `node_modules/**` o
 
 The list of known programs is built into the program ([assets/catalog.json](assets/catalog.json)).
 To add your own, put a `catalog.json` of the same form next to the program - its entries are added to
-the built-in ones and appear in **Set up** whenever their folder exists. Pull requests with new entries are welcome.
+the built-in ones and appear in **What to save** whenever their folder exists. Pull requests with new entries are welcome.
 
 ## What it does not do
 
@@ -118,6 +125,11 @@ Tested on Windows 11: build, scanning, setup, updating into a folder, versions a
 Check, Restore in "Just show" mode, the installer, the daily task in Task Scheduler, and the automatic run
 with its notification.
 
+Version 1.1 adds 111 automatic tests (`cargo test`): the full update -> check -> restore cycle in temporary folders
+with a byte-for-byte comparison of what was restored, interruption and stop, broken settings, bad `dest`, secrets,
+disks with and without the marker, plus every screen of the window in both themes, two sizes and two languages
+(frames are drawn without a window or GPU) and text contrast.
+
 Not tested yet - treat as a first version: a real restore onto a clean Windows, installing
 programs through winget during restore, Wi-Fi and driver export/import,
 WSL archives, Windows 10.
@@ -127,8 +139,12 @@ Until you have tried a restore yourself, keep another backup of the things you c
 
 - Written entirely in Rust. The whole program is one file of about 2.5 MB with nothing to install
   and no helper scripts; the kit carries a copy of it, so restore works on a clean Windows with no internet.
-- The window is drawn with [egui](https://github.com/emilk/egui) and uses the Windows 11 frosted-glass backdrop
-  (on Windows 10 it falls back to a plain dark background).
+- The window is drawn with [egui](https://github.com/emilk/egui): light and dark theme, glass-like panels.
+  Real Windows 11 transparency under the window is switched on in Settings -> Transparency effects
+  (off by default: on some graphics cards a transparent OpenGL window is unstable).
+- **Safe graphics mode:** `--safe-gfx`, the `RK_SAFE_GFX=1` environment variable or `"safeGraphics": true` in the
+  settings draw the window with no transparency or effects. If the window was not closed normally last time,
+  the program opens in this mode by itself and switches transparency off.
 - Copying is the program's own small engine ([src/sync.rs](src/sync.rs)): it compares size and modification
   time, copies through a temporary name (`*.rk-part`) and moves the old version to `_versions` only after the new file is whole,
   so an error or a stop never leaves a file missing from the kit; leftovers of a killed copy are cleaned at the next update.
@@ -141,12 +157,15 @@ Until you have tried a restore yourself, keep another backup of the things you c
 | File | What it does |
 | --- | --- |
 | `src/scan.rs` | looks at the computer and suggests what to save |
-| `src/update.rs` | "Update the kit" |
+| `src/update.rs` | "Update now" |
 | `src/check.rs` | "Check" |
-| `src/restore.rs` | "Restore after reinstalling" |
+| `src/restore.rs` | restore |
 | `src/sync.rs` | copying, versions, skip patterns (with tests) |
 | `src/sys.rs` | everything that talks to Windows: BitLocker, Task Scheduler, notification |
-| `src/ui.rs` | the window |
+| `src/disk.rs` | finding the backup disk by its marker |
+| `src/settings.rs` | `settings.json`, `dest` rules |
+| `src/ui/` | the window: theme (`theme.rs`), controls (`widgets.rs`), its own dialogs (`modal.rs`), pages (`pages/`), tests without a window (`tests.rs`) |
+| `src/e2e.rs`, `src/testkit.rs` | end-to-end tests and their sandbox |
 
 The program also has a few command-line switches (it never opens a console; redirect the output to see it):
 `--update`, `--update-dry`, `--check`, `--restore-dry <kit folder>`, `--scan`, and `--auto`, which Task Scheduler uses.
@@ -161,7 +180,7 @@ You need [Rust](https://rustup.rs). With the GNU toolchain (`x86_64-pc-windows-g
 for example [WinLibs](https://winlibs.com), must also be on `PATH`; with the MSVC toolchain, the Visual Studio Build Tools.
 
 ```powershell
-cargo test --release                                           # tests of the copying engine
+cargo test --release                                           # all automatic tests
 powershell -ExecutionPolicy Bypass -File build.ps1             # program -> dist\ReinstallKit
 powershell -ExecutionPolicy Bypass -File build.ps1 -Installer  # + dist\ReinstallKit-setup.exe (needs Inno Setup 6)
 ```

@@ -237,7 +237,7 @@ fn collect_inventory(s: &Settings, items: &[&Item], dir: &Path) -> Vec<String> {
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let rows: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(vec![]);
                 std::thread::scope(|s2| {
-                    for _ in 0..repos.len().min(8) {
+                    for _ in 0..repos.len().min(3) {
                         s2.spawn(|| loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(r) = repos.get(i) else { break };
@@ -580,7 +580,8 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
     let mut step = 0;
     let mut any_err = 0u64;
     let mut toast: Vec<String> = vec![];
-    let mut ctl = Ctl::new(Some(out.clone()), s.copy_threads as usize);
+    let wanted = s.copy_threads as usize;
+    let mut ctl = Ctl::new(Some(out.clone()), wanted);
     ctl.background = auto;
     if auto {
         sys::background_thread();
@@ -597,6 +598,7 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
             let kit_s = kit.to_string_lossy().into_owned();
             let place = kit.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let enc = sys::is_encrypted(&kit_s);
+            ctl.set_threads(sys::threads_for(sys::media_of(&kit_s), wanted, auto));
             let secrets_off = s.secrets_only_encrypted && !enc;
             // The kit folder is never created here: it already exists, because the marker is inside it.
             out.line("");
@@ -635,7 +637,7 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                             ex.extend(m.secret_files.iter().cloned());
                         }
                         let versions = kit.join("_versions").join(&stamp).join(&m.dest);
-                        job.plan = Some(plan_sync(Path::new(&src), &kit.join(&m.dest), &versions, Some(kit), &ex, &m.files, ctl.threads, &mut job.errs));
+                        job.plan = Some(plan_sync(Path::new(&src), &kit.join(&m.dest), &versions, Some(kit), &ex, &m.files, ctl.threads(), &mut job.errs));
                         if let Some(p) = &job.plan {
                             ctl.plan(p.bytes());
                         }

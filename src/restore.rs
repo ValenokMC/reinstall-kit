@@ -82,7 +82,8 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
     }
 
     // ---- Look at everything first, so the window knows how much there is to copy ----
-    let ctl = Ctl::new(Some(out.clone()), s.copy_threads as usize);
+    // Reading from the kit disk: a stick or a share takes fewer side-by-side reads than an SSD.
+    let ctl = Ctl::new(Some(out.clone()), sys::threads_for(sys::media_of(&kit_s), s.copy_threads as usize, false));
     out.status(tr!("rst.step.plan"));
     let mut prepared: HashMap<String, (String, bool, Plan, Vec<String>)> = HashMap::new();
     for m in &items {
@@ -99,7 +100,7 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
             dst = format!(r"{}\Restored\{}", std::env::var("USERPROFILE").unwrap_or_default(), m.dest);
         }
         let mut errs = vec![];
-        let plan = plan_restore(&src, Path::new(&dst), step_name == "folders", ctl.threads, &mut errs);
+        let plan = plan_restore(&src, Path::new(&dst), step_name == "folders", ctl.threads(), &mut errs);
         ctl.plan(plan.bytes());
         prepared.insert(m.dest.clone(), (dst, moved, plan, errs));
         if ctl.stopped() {

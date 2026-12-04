@@ -138,6 +138,85 @@ pub fn drive_there(path: &str) -> bool {
     root_of(path).map(|r| Path::new(&r).exists()).unwrap_or(false)
 }
 
+// ---- Kind of disk ----
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Media {
+    /// A network share.
+    Network,
+    /// A USB stick, a card, a drive Windows calls removable.
+    Removable,
+    /// Fixed disk without a seek penalty (an SSD).
+    Ssd,
+    /// Fixed disk that moves heads (an HDD, also most external USB hard disks).
+    Hdd,
+    /// Fixed disk that did not say.
+    Unknown,
+}
+
+/// How many files may be copied side by side onto this kind of disk, when the settings allow `wanted`.
+/// An SSD takes what the settings say; anything that is slow to seek, or unknown, gets at most 2; a network share 1.
+/// In the scheduled run the load is lower still.
+pub fn threads_for(media: Media, wanted: usize, auto: bool) -> usize {
+    let n = match media {
+        Media::Ssd => wanted,
+        Media::Network => 1,
+        Media::Removable | Media::Hdd | Media::Unknown => wanted.min(2),
+    };
+    let n = n.max(1);
+    if auto {
+        n.min(2)
+    } else {
+        n
+    }
+}
+
+/// Does the disk with this drive letter move heads when it seeks? None when Windows does not say.
+fn seek_penalty(letter: char) -> Option<bool> {
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows::Win32::System::Ioctl::{PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY};
+    use windows::Win32::System::IO::DeviceIoControl;
+    unsafe {
+        let h = CreateFileW(&HSTRING::from(format!(r"\\.\{}:", letter)), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+        let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+        let mut d = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut got = 0u32;
+        let r = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&q as *const _ as *const c_void),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(&mut d as *mut _ as *mut c_void),
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut got),
+            None,
+        );
+        let _ = CloseHandle(h);
+        if r.is_ok() && got as usize >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() {
+            Some(d.IncursSeekPenalty.as_bool())
+        } else {
+            None
+        }
+    }
+}
+
+/// The kind of disk the path is on (asked without administrator rights and without touching the disk's data).
+pub fn media_of(path: &str) -> Media {
+    let Some(root) = root_of(path) else { return Media::Unknown };
+    if root.starts_with(r"\\") {
+        return Media::Network;
+    }
+    match unsafe { GetDriveTypeW(&HSTRING::from(root.as_str())) } {
+        4 => Media::Network,
+        2 => Media::Removable,
+        3 => match seek_penalty(root.chars().next().unwrap_or('C')) {
+            Some(false) => Media::Ssd,
+            Some(true) => Media::Hdd,
+            None => Media::Unknown,
+        },
+        _ => Media::Unknown,
+    }
+}
+
 // ---- Drives --------------------------------------------------------------------
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Drive {
@@ -213,9 +292,12 @@ pub fn is_elevated() -> bool {
 }
 
 // ---- Being gentle with the computer ---------------------------------------------
+/// The whole process (all its threads, present and future) goes to the background: low CPU, disk and memory priority.
+/// Used by the scheduled run, which must never get in the way of the user's work.
 pub fn low_priority_process() {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        let _ = SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
     }
 }
 /// Lowers CPU, disk and memory priority of the calling (working) thread.
@@ -302,9 +384,43 @@ pub fn has_tool(prog: &str) -> bool {
     find_in_path(prog).is_some()
 }
 
+/// At most this many external programs (winget, git, pip...) run at the same time. Waiting for a free place
+/// sleeps on a condition variable: nothing spins.
+static PROC_GATE: (std::sync::Mutex<(usize, usize)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 3)), std::sync::Condvar::new());
+pub fn set_process_limit(n: usize) {
+    if let Ok(mut g) = PROC_GATE.0.lock() {
+        g.1 = n.max(1);
+    }
+    PROC_GATE.1.notify_all();
+}
+struct Slot;
+impl Slot {
+    fn take() -> Slot {
+        if let Ok(mut g) = PROC_GATE.0.lock() {
+            while g.0 >= g.1 {
+                match PROC_GATE.1.wait(g) {
+                    Ok(x) => g = x,
+                    Err(_) => return Slot,
+                }
+            }
+            g.0 += 1;
+        }
+        Slot
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Ok(mut g) = PROC_GATE.0.lock() {
+            g.0 = g.0.saturating_sub(1);
+        }
+        PROC_GATE.1.notify_one();
+    }
+}
+
 /// Runs a program with no visible window; returns its exit code and what it printed.
 pub fn run(prog: &str, args: &[&str]) -> Option<(i32, String)> {
     let path = find_in_path(prog)?;
+    let _slot = Slot::take();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut cmd = if ext == "cmd" || ext == "bat" {
         let mut c = Command::new("cmd.exe");
@@ -585,6 +701,42 @@ pub fn apply_glass(hwnd: isize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The copy goes side by side only as far as the disk can bear; the scheduled run is gentler still.
+    #[test]
+    fn threads_follow_the_kind_of_disk() {
+        assert_eq!(threads_for(Media::Ssd, 4, false), 4);
+        assert_eq!(threads_for(Media::Ssd, 4, true), 2);
+        assert_eq!(threads_for(Media::Hdd, 4, false), 2);
+        assert_eq!(threads_for(Media::Removable, 8, false), 2);
+        assert_eq!(threads_for(Media::Unknown, 4, false), 2);
+        assert_eq!(threads_for(Media::Network, 4, false), 1);
+        assert_eq!(threads_for(Media::Ssd, 1, true), 1);
+        assert_eq!(threads_for(Media::Hdd, 0, false), 1);
+        // The question can be asked of this very machine without failing.
+        let _ = media_of(&std::env::temp_dir().to_string_lossy());
+        assert_eq!(media_of(r"\\host\share\x"), Media::Network);
+    }
+
+    // At most the allowed number of programs run at once, and all of them get their turn.
+    #[test]
+    fn process_gate_limits_and_releases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..10 {
+                s.spawn(|| {
+                    let _slot = Slot::take();
+                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 3);
+        assert_eq!(PROC_GATE.0.lock().unwrap().0, 0);
+    }
 
     // Findings 3 and 7: the lock and the task belong to one installation, not to every copy of the exe.
     #[test]

@@ -60,6 +60,7 @@ fn main() {
         // From Task Scheduler: no window at all, low priority, a notification when the copy is made.
         "--auto" => {
             sys::low_priority_process();
+            sys::set_process_limit(2);
             let (code, msgs) = headless(|o| update::run(false, true, o));
             for m in msgs {
                 if let Msg::Toast(title, text) = m {

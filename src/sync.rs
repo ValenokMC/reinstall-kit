@@ -149,7 +149,7 @@ pub struct Ctl {
     started: Instant,
     last_ms: AtomicU64,
     /// Threads for small files (1 = one by one).
-    pub threads: usize,
+    threads: AtomicUsize,
     /// Worker threads lower their own priority (the scheduled run).
     pub background: bool,
     /// Files of this size or more are copied one by one, with progress and cancel.
@@ -165,10 +165,17 @@ impl Ctl {
             total: AtomicU64::new(0),
             started: Instant::now(),
             last_ms: AtomicU64::new(0),
-            threads: threads.clamp(1, 16),
+            threads: AtomicUsize::new(threads.clamp(1, 16)),
             background: false,
             big_from: SMALL_MAX,
         }
+    }
+    /// How many small files go side by side (set per disk: an SSD takes more than a stick or a share).
+    pub fn threads(&self) -> usize {
+        self.threads.load(Ordering::Relaxed)
+    }
+    pub fn set_threads(&self, n: usize) {
+        self.threads.store(n.clamp(1, 16), Ordering::Relaxed);
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.out.as_ref().map(|o| o.stopped()).unwrap_or(false)
@@ -819,7 +826,7 @@ pub fn execute(plan: &Plan, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> S
         errors.extend(a.errs);
         handled += a.handled;
     };
-    let a = run_tasks(&small, versions, ctl, ctl.threads);
+    let a = run_tasks(&small, versions, ctl, ctl.threads());
     add(a, &mut st, errors);
     let a = run_tasks(&big, versions, ctl, 1);
     add(a, &mut st, errors);
@@ -848,7 +855,7 @@ pub fn execute(plan: &Plan, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> S
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn sync_dir(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exclude: &[String], only: &[String], dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
-    let plan = plan_sync(src, dst, versions, kit, exclude, only, ctl.threads, errors);
+    let plan = plan_sync(src, dst, versions, kit, exclude, only, ctl.threads(), errors);
     ctl.plan(plan.bytes());
     execute(&plan, dry, ctl, errors)
 }
@@ -856,7 +863,7 @@ pub fn sync_dir(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exc
 /// Restore: copies `src` into `dst`. Never deletes.
 #[cfg(test)]
 pub fn copy_dir(src: &Path, dst: &Path, keep_newer: bool, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
-    let plan = plan_restore(src, dst, keep_newer, ctl.threads, errors);
+    let plan = plan_restore(src, dst, keep_newer, ctl.threads(), errors);
     ctl.plan(plan.bytes());
     execute(&plan, dry, ctl, errors)
 }

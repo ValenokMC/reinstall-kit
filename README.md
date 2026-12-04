@@ -80,7 +80,7 @@ and you can edit it by hand:
 | `destinations` | One or two places for the copy. A `ReinstallKit` folder lives inside each. The place is found by the marker file `ReinstallKit\.reinstallkit-disk`, not by the drive letter - see below. |
 | `secretsOnlyEncrypted` | `true`: items marked `secret` go only to a BitLocker-protected drive. On a drive that is not protected, secrets already saved there earlier are removed from the kit and from `_versions` (the only place where the program really deletes files, and only secret paths of the items inside the kit). |
 | `keepVersionsDays` | How many days previous versions of files are kept. |
-| `copyThreads` | How many files are copied side by side (small ones; default 4, `1` = one by one). Fewer is gentler to an external hard disk. |
+| `copyThreads` | How many files are copied side by side (small ones; default 4, `1` = one by one). The upper limit: on a stick, a hard disk or an unknown disk the program uses at most 2, on a network share 1, and the scheduled run at most 2 at low priority. See `docs/perf.md`. |
 | `schedule` | `enabled` and `time` of the daily update. |
 | `notify` | Show the notification after an automatic update. |
 | `excludeAlways` | Patterns skipped in personal, project and own folders (`node_modules`, `venv`…). |

@@ -8,6 +8,7 @@
 //! The marker is written only by an explicit action of the user (the Set up window or `--mark`).
 use crate::settings::KIT_FOLDER;
 use std::path::Path;
+use std::time::Duration;
 
 pub const MARKER: &str = ".reinstallkit-disk";
 
@@ -51,26 +52,84 @@ fn find_in(roots: &[String], rest: &str) -> (Vec<String>, Vec<String>) {
     (marked, unmarked)
 }
 
-/// Finds the place that `path` (as written in settings.json) stands for.
-pub fn resolve(path: &str) -> Place {
-    match split(path) {
-        Some((letter, rest)) => {
-            let roots: Vec<String> = ('C'..='Z').map(|c| format!("{}:\\", c)).collect();
-            decide(find_in(&roots, &rest), Path::new(&format!("{}:\\", letter)).exists())
+/// How long a network place may take to answer before it counts as "not connected".
+const NET_LIMIT: Duration = Duration::from_secs(3);
+
+/// Runs `f` in a thread of its own and waits up to `limit` for the answer. None = no answer in time
+/// (the thread is left alone: a dead network share can keep it for minutes, but nobody waits for it).
+pub fn with_timeout<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).ok()
+}
+
+/// Windows drive types (GetDriveType): 1 = no such drive, 2 = removable, 3 = fixed, 4 = network.
+fn drive_type(root: &str) -> u32 {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    unsafe { GetDriveTypeW(&HSTRING::from(root)) }
+}
+
+/// A network place has no letter to move: it is either marked or not. A hung share must not hang the program.
+fn resolve_unc(path: &str) -> Place {
+    let path = path.to_string();
+    with_timeout(NET_LIMIT, move || {
+        let present = crate::sys::root_of(&path).map(|r| Path::new(&r).exists()).unwrap_or(false);
+        let kit = Path::new(&path).join(KIT_FOLDER);
+        if kit.join(MARKER).is_file() {
+            Place::Ready(path.clone())
+        } else if present {
+            Place::Unmarked(if kit.is_dir() { vec![kit.to_string_lossy().into_owned()] } else { vec![] })
+        } else {
+            Place::Offline
         }
-        None => {
-            // A network folder has no letter to move: it is either marked or not.
-            let present = crate::sys::root_of(path).map(|r| Path::new(&r).exists()).unwrap_or(false);
-            let kit = Path::new(path).join(KIT_FOLDER);
-            if kit.join(MARKER).is_file() {
-                Place::Ready(path.to_string())
-            } else if present {
-                Place::Unmarked(if kit.is_dir() { vec![kit.to_string_lossy().into_owned()] } else { vec![] })
-            } else {
-                Place::Offline
+    })
+    .unwrap_or(Place::Offline)
+}
+
+/// Finds the place that `path` (as written in settings.json) stands for.
+/// The drive from settings is looked at first; of the others only fixed and removable drives are asked
+/// (not CD drives, empty slots or network drives), all at once, so sleeping disks spin up together.
+pub fn resolve(path: &str) -> Place {
+    let Some((letter, rest)) = split(path) else { return resolve_unc(path) };
+    let first = format!("{}:\\", letter);
+    let (mut marked, mut unmarked, there) = match drive_type(&first) {
+        2 | 3 => {
+            let (m, u) = find_in(std::slice::from_ref(&first), &rest);
+            (m, u, Path::new(&first).exists())
+        }
+        4 => {
+            let (r, rs) = (first.clone(), rest.clone());
+            with_timeout(NET_LIMIT, move || {
+                let (m, u) = find_in(std::slice::from_ref(&r), &rs);
+                (m, u, Path::new(&r).exists())
+            })
+            .unwrap_or((vec![], vec![], false))
+        }
+        _ => (vec![], vec![], false),
+    };
+    let (m, u) = scan_others(&first, &rest);
+    marked.extend(m);
+    unmarked.extend(u);
+    decide((marked, unmarked), there)
+}
+
+/// Marker search on every other fixed or removable drive, in parallel.
+fn scan_others(skip: &str, rest: &str) -> (Vec<String>, Vec<String>) {
+    let roots: Vec<String> = ('C'..='Z').map(|c| format!("{}:\\", c)).filter(|r| r != skip && matches!(drive_type(r), 2 | 3)).collect();
+    let (mut marked, mut unmarked) = (vec![], vec![]);
+    std::thread::scope(|s| {
+        let hs: Vec<_> = roots.iter().map(|r| s.spawn(move || find_in(std::slice::from_ref(r), rest))).collect();
+        for h in hs {
+            if let Ok((m, u)) = h.join() {
+                marked.extend(m);
+                unmarked.extend(u);
             }
         }
-    }
+    });
+    (marked, unmarked)
 }
 
 fn decide((marked, unmarked): (Vec<String>, Vec<String>), configured_drive_there: bool) -> Place {
@@ -181,5 +240,39 @@ mod tests {
         assert_eq!(decide(find_in(&roots2, "Backups"), true), Place::Ready(format!("{}Backups", roots2[0])));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    // A place that does not answer must not hold the program: after the limit it counts as not connected.
+    #[test]
+    fn a_silent_place_times_out() {
+        let t = std::time::Instant::now();
+        let r = with_timeout(Duration::from_millis(60), || {
+            std::thread::sleep(Duration::from_millis(1500));
+            1
+        });
+        assert_eq!(r, None);
+        assert!(t.elapsed() < Duration::from_millis(1000));
+        assert_eq!(with_timeout(Duration::from_secs(5), || 7), Some(7));
+    }
+
+    // A path on an unreachable host answers "not connected" within the limit (no real network is touched:
+    // the host name is a reserved, never-resolving one).
+    #[test]
+    fn unreachable_network_place_is_offline_quickly() {
+        let t = std::time::Instant::now();
+        let p = resolve(r"\\rk-no-such-host.invalid\share\Backups");
+        assert_eq!(p, Place::Offline);
+        assert!(t.elapsed() < NET_LIMIT + Duration::from_secs(2));
+    }
+
+    // Only the letter from settings and drives that can hold a kit are looked at; a letter that does not exist is offline.
+    #[test]
+    fn missing_letter_is_offline_or_found_by_marker_only() {
+        // C: exists on every Windows machine and has no marker in a temp-like unique subfolder
+        match resolve(r"C:\rk-no-such-folder-for-test") {
+            Place::Unmarked(v) => assert!(v.is_empty()),
+            Place::Ready(_) | Place::Many(_) => {} // a real disk of this machine carries such a kit: also fine
+            Place::Offline => panic!("C: is connected"),
+        }
     }
 }

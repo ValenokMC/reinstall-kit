@@ -635,7 +635,7 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                             ex.extend(m.secret_files.iter().cloned());
                         }
                         let versions = kit.join("_versions").join(&stamp).join(&m.dest);
-                        job.plan = Some(plan_sync(Path::new(&src), &kit.join(&m.dest), &versions, Some(kit), &ex, &m.files, &mut job.errs));
+                        job.plan = Some(plan_sync(Path::new(&src), &kit.join(&m.dest), &versions, Some(kit), &ex, &m.files, ctl.threads, &mut job.errs));
                         if let Some(p) = &job.plan {
                             ctl.plan(p.bytes());
                         }

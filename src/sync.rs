@@ -216,50 +216,111 @@ pub struct Entry {
     pub time: SystemTime,
 }
 
-/// Lists files under `root` (relative path with '/', full path, size, modified). Links and junctions are not followed.
-/// A folder or an entry that cannot be read goes to `errors`: the list is then incomplete.
-fn list(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<Entry> {
-    let mut out = vec![];
-    let skip_all = filter.is_empty();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        let rd = match fs::read_dir(&dir) {
-            Ok(r) => r,
+/// Reads one folder: its files go to `out`, its subfolders (still to be read) to `subs`.
+fn scan_dir(dir: &Path, rel: &str, filter: &Filter, out: &mut Vec<Entry>, subs: &mut Vec<(PathBuf, String)>, errors: &mut Vec<String>) {
+    let no_filter = filter.is_empty();
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            errors.push(format!("{}: {}", dir.display(), e));
+            return;
+        }
+    };
+    for ent in rd {
+        let ent = match ent {
+            Ok(e) => e,
             Err(e) => {
                 errors.push(format!("{}: {}", dir.display(), e));
                 continue;
             }
         };
-        for ent in rd {
-            let ent = match ent {
-                Ok(e) => e,
-                Err(e) => {
-                    errors.push(format!("{}: {}", dir.display(), e));
-                    continue;
-                }
-            };
-            let md = match ent.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    errors.push(format!("{}: {}", ent.path().display(), e));
-                    continue;
-                }
-            };
-            if is_reparse(&md) {
+        let md = match ent.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}: {}", ent.path().display(), e));
                 continue;
             }
-            let name = ent.file_name().to_string_lossy().into_owned();
-            let r = if rel.is_empty() { name } else { format!("{}/{}", rel, name) };
-            if md.is_dir() {
-                if skip_all || !filter.dir_excluded(&r) {
-                    stack.push((ent.path(), r));
-                }
-            } else if skip_all || !filter.excluded(&r) {
-                out.push(Entry { rel: r, path: ent.path(), len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
+        };
+        if is_reparse(&md) {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let r = if rel.is_empty() { name } else { format!("{}/{}", rel, name) };
+        if md.is_dir() {
+            if no_filter || !filter.dir_excluded(&r) {
+                subs.push((ent.path(), r));
             }
+        } else if no_filter || !filter.excluded(&r) {
+            out.push(Entry { rel: r, path: ent.path(), len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
         }
     }
+}
+
+/// Lists files under `root` (relative path with '/', full path, size, modified). Links and junctions are not followed.
+/// A folder or an entry that cannot be read goes to `errors`: the list is then incomplete.
+fn list(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<Entry> {
+    let mut out = vec![];
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        scan_dir(&dir, &rel, filter, &mut out, &mut stack, errors);
+    }
     out
+}
+
+/// The same as `list`, with several threads reading different folders at once. Reading a folder is mostly
+/// waiting (for the file system and for virus scanners), so this is several times faster than one thread.
+fn list_par(root: &Path, filter: &Filter, threads: usize, errors: &mut Vec<String>) -> Vec<Entry> {
+    use std::sync::{Condvar, Mutex};
+    if threads <= 1 {
+        return list(root, filter, errors);
+    }
+    // (folders waiting, folders being read right now)
+    let state: Mutex<(Vec<(PathBuf, String)>, usize)> = Mutex::new((vec![(root.to_path_buf(), String::new())], 0));
+    let wake = Condvar::new();
+    let mut all = vec![];
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let (mut out, mut errs) = (vec![], vec![]);
+                    loop {
+                        let job = {
+                            let mut g = state.lock().unwrap();
+                            loop {
+                                if let Some(j) = g.0.pop() {
+                                    g.1 += 1;
+                                    break Some(j);
+                                }
+                                if g.1 == 0 {
+                                    break None; // nothing waits and nobody can add more
+                                }
+                                g = wake.wait(g).unwrap();
+                            }
+                        };
+                        let Some((dir, rel)) = job else {
+                            wake.notify_all();
+                            break;
+                        };
+                        let mut subs = vec![];
+                        scan_dir(&dir, &rel, filter, &mut out, &mut subs, &mut errs);
+                        let mut g = state.lock().unwrap();
+                        g.0.extend(subs);
+                        g.1 -= 1;
+                        drop(g);
+                        wake.notify_all();
+                    }
+                    (out, errs)
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok((o, e)) = h.join() {
+                all.extend(o);
+                errors.extend(e);
+            }
+        }
+    });
+    all
 }
 
 fn same(len: u64, time: SystemTime, len2: u64, time2: SystemTime) -> bool {
@@ -367,7 +428,8 @@ fn refusal(src: &Path, dst: &Path, versions: Option<&Path>, kit: Option<&Path>) 
 /// Looks at `src` and the kit folder `dst` and lists what is to be done to make `dst` a mirror of `src`.
 /// `only` (if not empty) limits the job to these files from the top of `src`. `kit` is the root of the kit (never mirrored into).
 /// Nothing is written.
-pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exclude: &[String], only: &[String], errors: &mut Vec<String>) -> Plan {
+#[allow(clippy::too_many_arguments)]
+pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exclude: &[String], only: &[String], threads: usize, errors: &mut Vec<String>) -> Plan {
     let (src, dst, versions) = (long(src), long(dst), long(versions));
     let mut plan = Plan::new(dst.clone(), Some(versions.clone()));
     if let Some(why) = refusal(&src, &dst, Some(&versions), kit) {
@@ -379,46 +441,53 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
     let filter = Filter::new(exclude);
     let before = errors.len();
 
-    let files: Vec<Entry> = if only.is_empty() {
-        list(&src, &filter, errors)
-    } else {
-        let mut v = vec![];
-        for f in only {
-            let rel = f.trim().replace('\\', "/");
-            let rel = rel.trim_matches('/');
-            if rel.is_empty() || filter.excluded(rel) {
-                continue;
+    // Both sides are read at the same time, each by several threads.
+    let (files, dst_listing) = std::thread::scope(|s| {
+        let dst_side = s.spawn(|| {
+            let mut derr = vec![];
+            let l = if dst.is_dir() { list_par(&dst, &Filter::new(&[]), threads, &mut derr) } else { vec![] };
+            (l, derr)
+        });
+        let files: Vec<Entry> = if only.is_empty() {
+            list_par(&src, &filter, threads, errors)
+        } else {
+            let mut v = vec![];
+            for f in only {
+                let rel = f.trim().replace('\\', "/");
+                let rel = rel.trim_matches('/');
+                if rel.is_empty() || filter.excluded(rel) {
+                    continue;
+                }
+                let p = rel_path(&src, rel);
+                match fs::metadata(&p) {
+                    Ok(md) if md.is_file() => v.push(Entry { rel: rel.to_string(), path: p, len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) }),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    // Cannot say whether the file is there: it must not be taken for deleted.
+                    Err(e) => errors.push(format!("{}: {}", p.display(), e)),
+                }
             }
-            let p = rel_path(&src, rel);
-            match fs::metadata(&p) {
-                Ok(md) if md.is_file() => v.push(Entry { rel: rel.to_string(), path: p, len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) }),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                // Cannot say whether the file is there: it must not be taken for deleted.
-                Err(e) => errors.push(format!("{}: {}", p.display(), e)),
-            }
-        }
-        v
-    };
+            v
+        };
+        (files, dst_side.join().unwrap_or_default())
+    });
     // If the source could not be read completely, do not treat unseen files as deleted.
     let incomplete = errors.len() > before;
 
-    // The kit side is read once; files are compared with this map instead of asking the disk for each of them.
+    // The kit side was read once; files are compared with this map instead of asking the disk for each of them.
     let mut dmap: HashMap<String, Entry> = HashMap::new();
     let mut dst_failed = false;
-    if dst.is_dir() {
-        let mut derr = vec![];
-        for e in list(&dst, &Filter::new(&[]), &mut derr) {
-            if is_part(&e.rel) {
-                plan.parts.push(e.path);
-            } else {
-                dmap.insert(e.rel.to_lowercase(), e);
-            }
+    let (dst_files, derr) = dst_listing;
+    for e in dst_files {
+        if is_part(&e.rel) {
+            plan.parts.push(e.path);
+        } else {
+            dmap.insert(e.rel.to_lowercase(), e);
         }
-        if !derr.is_empty() {
-            dst_failed = true;
-            errors.extend(derr);
-        }
+    }
+    if !derr.is_empty() {
+        dst_failed = true;
+        errors.extend(derr);
     }
 
     for f in files {
@@ -456,13 +525,15 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
 
 /// Restore: lists what is to be copied from `src` (a kit folder) into `dst`. Never deletes.
 /// With `keep_newer`, a file that is newer on the computer is left alone.
-pub fn plan_restore(src: &Path, dst: &Path, keep_newer: bool, errors: &mut Vec<String>) -> Plan {
+pub fn plan_restore(src: &Path, dst: &Path, keep_newer: bool, threads: usize, errors: &mut Vec<String>) -> Plan {
     let (src, dst) = (long(src), long(dst));
     let mut plan = Plan::new(dst.clone(), None);
     let before = errors.len();
-    for f in list(&src, &Filter::new(&[]), errors) {
+    let files = list_par(&src, &Filter::new(&[]), threads, errors);
+    // Each file is compared with its twin on the computer: asking the disk is mostly waiting, so in parallel.
+    let one = |f: &Entry| -> Option<Task> {
         if is_part(&f.rel) {
-            continue; // a half-copied file of the kit is not a file of the user
+            return None; // a half-copied file of the kit is not a file of the user
         }
         let target = rel_path(&dst, &f.rel);
         let mut replaces = false;
@@ -470,16 +541,22 @@ pub fn plan_restore(src: &Path, dst: &Path, keep_newer: bool, errors: &mut Vec<S
             let time = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             if md.is_file() {
                 if same(f.len, f.time, md.len(), time) {
-                    continue;
+                    return None;
                 }
                 replaces = true;
             }
             if keep_newer && time > f.time {
-                continue;
+                return None;
             }
         }
-        plan.tasks.push(Task { rel: f.rel, src: f.path, target, len: f.len, replaces });
-    }
+        Some(Task { rel: f.rel.clone(), src: f.path.clone(), target, len: f.len, replaces })
+    };
+    let chunk = files.len().div_ceil(threads.max(1)).max(1);
+    let tasks: Vec<Task> = std::thread::scope(|s| {
+        let hs: Vec<_> = files.chunks(chunk).map(|c| s.spawn(|| c.iter().filter_map(one).collect::<Vec<_>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    plan.tasks = tasks;
     plan.problems = (errors.len() - before) as u64;
     plan
 }
@@ -771,7 +848,7 @@ pub fn execute(plan: &Plan, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> S
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn sync_dir(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exclude: &[String], only: &[String], dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
-    let plan = plan_sync(src, dst, versions, kit, exclude, only, errors);
+    let plan = plan_sync(src, dst, versions, kit, exclude, only, ctl.threads, errors);
     ctl.plan(plan.bytes());
     execute(&plan, dry, ctl, errors)
 }
@@ -779,7 +856,7 @@ pub fn sync_dir(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, exc
 /// Restore: copies `src` into `dst`. Never deletes.
 #[cfg(test)]
 pub fn copy_dir(src: &Path, dst: &Path, keep_newer: bool, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
-    let plan = plan_restore(src, dst, keep_newer, errors);
+    let plan = plan_restore(src, dst, keep_newer, ctl.threads, errors);
     ctl.plan(plan.bytes());
     execute(&plan, dry, ctl, errors)
 }
@@ -822,22 +899,10 @@ pub fn purge_matching(dir: &Path, patterns: &[String]) -> (u64, Vec<String>) {
     (n, errs)
 }
 
-/// Leftover `*.rk-part` files under `dir` (names only, nothing is opened).
+/// Leftover `*.rk-part` files under `dir`, except in "_versions" (a part never gets there). Read by several threads.
 pub fn find_parts(dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
-    let mut stack = vec![long(dir)];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                stack.push(e.path());
-            } else if is_part(&e.file_name().to_string_lossy()) {
-                out.push(e.path());
-            }
-        }
-    }
-    out
+    let skip = Filter::new(&["/_versions/**".to_string()]);
+    list_par(&long(dir), &skip, 8, &mut vec![]).into_iter().filter(|e| is_part(&e.rel)).map(|e| e.path).collect()
 }
 
 /// Folder size with a time limit, so a huge folder never stalls the scan. Returns (bytes, cut short).
@@ -996,7 +1061,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         fs::write(src.join("big.bin"), vec![7u8; 6 << 20]).unwrap();
         let mut errs = vec![];
-        let plan = plan_sync(&src, &dst, &ver, None, &[], &[], &mut errs);
+        let plan = plan_sync(&src, &dst, &ver, None, &[], &[], 1, &mut errs);
         assert_eq!(plan.tasks.len(), 1);
         c.request_stop(); // the window's Stop button, pressed while the file is being copied
         let o = process(&plan.tasks[0], plan.versions.as_deref(), &c);
@@ -1059,7 +1124,7 @@ mod tests {
         put(&dst.join("z.rk-part"), "half");
         let target = b.join("user");
         let mut errs = vec![];
-        let plan = plan_restore(&dst, &target, true, &mut errs);
+        let plan = plan_restore(&dst, &target, true, 1, &mut errs);
         assert_eq!(plan.tasks.len(), 1);
         let st = execute(&plan, false, &c, &mut errs);
         assert_eq!(st.copied, 1);
@@ -1078,21 +1143,21 @@ mod tests {
         let ver = kit.join("_versions/2026-01-01");
         let c = ctl(1);
         let mut errs = vec![];
-        let plan = plan_sync(&src, &kit, &ver, Some(&kit), &[], &[], &mut errs);
+        let plan = plan_sync(&src, &kit, &ver, Some(&kit), &[], &[], 1, &mut errs);
         assert!(plan.refused && errs.len() == 1);
         let st = execute(&plan, false, &c, &mut errs);
         assert_eq!(st.copied + st.versioned, 0);
         assert!(kit.join(".reinstallkit-disk").exists() && kit.join("_kit/ReinstallKit.exe").exists());
         // a folder that contains the versions
         let mut errs = vec![];
-        assert!(plan_sync(&src, &kit.join("files"), &kit.join("files/x"), Some(&kit), &[], &[], &mut errs).refused);
+        assert!(plan_sync(&src, &kit.join("files"), &kit.join("files/x"), Some(&kit), &[], &[], 1, &mut errs).refused);
         // the destination inside the source, and the other way round
         let mut errs = vec![];
-        assert!(plan_sync(&src, &src.join("copy"), &b.join("v"), None, &[], &[], &mut errs).refused);
-        assert!(plan_sync(&src.join("deep"), &src, &b.join("v"), None, &[], &[], &mut errs).refused);
+        assert!(plan_sync(&src, &src.join("copy"), &b.join("v"), None, &[], &[], 1, &mut errs).refused);
+        assert!(plan_sync(&src.join("deep"), &src, &b.join("v"), None, &[], &[], 1, &mut errs).refused);
         // a sound destination is fine, and paths compare without regard to case or a trailing slash
         let mut errs = vec![];
-        assert!(!plan_sync(&src, &kit.join("files").join("x"), &kit.join("_versions").join("d").join("x"), Some(&kit), &[], &[], &mut errs).refused);
+        assert!(!plan_sync(&src, &kit.join("files").join("x"), &kit.join("_versions").join("d").join("x"), Some(&kit), &[], &[], 1, &mut errs).refused);
         let upper = PathBuf::from(kit.to_string_lossy().to_uppercase() + "\\");
         assert!(refusal(&src, &upper, None, Some(&kit)).is_some());
         let _ = fs::remove_dir_all(&b);
@@ -1192,7 +1257,7 @@ mod tests {
         assert!(fs::metadata(dst.join("ro.txt")).unwrap().permissions().readonly());
         // restore brings the attribute back
         let mut errs = vec![];
-        let plan = plan_restore(&dst, &user, false, &mut errs);
+        let plan = plan_restore(&dst, &user, false, 1, &mut errs);
         assert_eq!(execute(&plan, false, &c, &mut errs).copied, 1);
         assert!(fs::metadata(user.join("ro.txt")).unwrap().permissions().readonly());
         // it changes (read-only is lifted for a moment), and the kit replaces its read-only copy
@@ -1207,7 +1272,7 @@ mod tests {
         assert_eq!((s.copied, s.versioned, s.errors), (1, 1, 0), "{:?}", errs);
         assert_eq!(fs::read_to_string(dst.join("ro.txt")).unwrap(), "two!");
         // restore: a read-only file on the computer is replaced by the kit's newer version, and the new file is not read-only
-        let plan = plan_restore(&dst, &user, false, &mut errs);
+        let plan = plan_restore(&dst, &user, false, 1, &mut errs);
         let st = execute(&plan, false, &c, &mut errs);
         assert_eq!((st.copied, st.errors), (1, 0), "{:?}", errs);
         assert_eq!(fs::read_to_string(user.join("ro.txt")).unwrap(), "two!");
@@ -1262,6 +1327,29 @@ mod tests {
         assert!(!ver.exists());
         let real = sync(&src, &dst, &ver, &[], &[], false, &ctl(4), &mut vec![]);
         assert_eq!((dry.copied, dry.bytes, dry.versioned), (real.copied, real.bytes, real.versioned));
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn parallel_listing_equals_sequential() {
+        let b = base("listpar");
+        for i in 0..300 {
+            put(&b.join(format!("a{}/b{}/c{}/f{}.txt", i % 4, i % 5, i % 6, i)), "x");
+        }
+        put(&b.join("node_modules/x/y.js"), "x");
+        let f = Filter::new(&["node_modules/**".to_string(), "*.tmp".to_string()]);
+        let (mut e1, mut e2) = (vec![], vec![]);
+        let mut seq: Vec<String> = list(&long(&b), &f, &mut e1).into_iter().map(|e| e.rel).collect();
+        let mut par: Vec<String> = list_par(&long(&b), &f, 6, &mut e2).into_iter().map(|e| e.rel).collect();
+        seq.sort();
+        par.sort();
+        assert_eq!(seq.len(), 300);
+        assert_eq!(seq, par);
+        assert!(e1.is_empty() && e2.is_empty());
+        // a folder that is not there is an error in both, not a hang
+        let (mut e3, mut e4) = (vec![], vec![]);
+        assert!(list_par(&long(&b.join("nope")), &f, 6, &mut e3).is_empty() && list(&long(&b.join("nope")), &f, &mut e4).is_empty());
+        assert_eq!((e3.len(), e4.len()), (1, 1));
         let _ = fs::remove_dir_all(&b);
     }
 }

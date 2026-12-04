@@ -99,7 +99,7 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
             dst = format!(r"{}\Restored\{}", std::env::var("USERPROFILE").unwrap_or_default(), m.dest);
         }
         let mut errs = vec![];
-        let plan = plan_restore(&src, Path::new(&dst), step_name == "folders", &mut errs);
+        let plan = plan_restore(&src, Path::new(&dst), step_name == "folders", ctl.threads, &mut errs);
         ctl.plan(plan.bytes());
         prepared.insert(m.dest.clone(), (dst, moved, plan, errs));
         if ctl.stopped() {

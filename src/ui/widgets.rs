@@ -431,9 +431,37 @@ pub fn progress(ui: &mut Ui, th: &Theme, frac: Option<f32>, h: f32) {
             let x = rect.left() - w + (rect.width() + w) * t;
             let seg = Rect::from_min_max(pos2(x.max(rect.left()), rect.top()), pos2((x + w).min(rect.right()), rect.bottom()));
             p.rect_filled(seg, r, th.acc);
-            ui.ctx().request_repaint();
+            tick(ui);
         }
     }
+}
+
+/// Asks for the next frame of an animation: at most 30 frames a second, and only while something moves.
+pub fn tick(ui: &Ui) {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// A turning arc, like egui's spinner but at 30 frames a second.
+pub fn spinner(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    spinner_at(ui, rect, color);
+}
+pub fn spinner_at(ui: &Ui, rect: Rect, color: Color32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    tick(ui);
+    let radius = rect.height() / 2.0 - 2.0;
+    let time = ui.input(|i| i.time);
+    let start = time * std::f64::consts::TAU;
+    let end = start + 240f64.to_radians() * time.sin();
+    let points: Vec<Pos2> = (0..20)
+        .map(|i| {
+            let a = start + (end - start) * i as f64 / 20.0;
+            rect.center() + radius * vec2(a.cos() as f32, a.sin() as f32)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(2.5_f32, color)));
 }
 
 /// The round status sign of the status card (56 px): an icon, or a spinner while something runs.
@@ -447,8 +475,7 @@ pub fn badge(ui: &mut Ui, th: &Theme, tone: Tone, icon: Option<char>) {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, i, icons(26.0), if tone == Tone::Neutral { th.t2 } else { fg });
         }
         None => {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(14.0)));
-            child.add(egui::Spinner::new().size(28.0).color(fg));
+            spinner_at(ui, rect.shrink(14.0), fg);
         }
     }
 }
@@ -618,8 +645,7 @@ pub fn nav_item(ui: &mut Ui, th: &Theme, icon: char, label: &str, selected: bool
     p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, icon, icons(16.0), th.t);
     p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, label, if selected { semi(14.0) } else { font(14.0) }, th.t);
     if busy {
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), vec2(14.0, 14.0))));
-        child.add(egui::Spinner::new().size(14.0).color(th.acc));
+        spinner_at(ui, Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), vec2(14.0, 14.0)), th.acc);
     } else if let Some(t) = mark {
         p.circle_filled(pos2(rect.right() - 18.0, rect.center().y), 4.0, th.tone(t).0);
     }

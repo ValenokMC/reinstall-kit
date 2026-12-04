@@ -227,6 +227,7 @@ pub fn apply(ctx: &egui::Context, th: &Theme) {
     v.selection.bg_fill = th.acc.gamma_multiply(0.45);
     v.selection.stroke = Stroke::new(1.0_f32, th.t);
     v.text_cursor.stroke = Stroke::new(2.0_f32, th.acct);
+    v.text_cursor.blink = false; // a blinking cursor would wake the window twice a second
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive, &mut v.widgets.open] {
         w.rounding = Rounding::same(8.0);
         w.fg_stroke = Stroke::new(1.0_f32, th.t);

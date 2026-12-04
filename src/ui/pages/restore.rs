@@ -74,7 +74,7 @@ impl App {
             widgets::glass(ui, &th, 16.0, 20.0, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(18.0).color(th.acc));
+                    widgets::spinner(ui, 18.0, th.acc);
                     let t = if self.job.as_ref().map(|j| j.kind == JobKind::RestoreDry).unwrap_or(false) { tr!("ui.rst.run.dry") } else { tr!("ui.rst.run") };
                     widgets::text(ui, &t, semi(16.0), th.t);
                 });

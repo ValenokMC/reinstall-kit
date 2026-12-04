@@ -179,7 +179,7 @@ impl App {
         widgets::para(ui, &tr!("ui.where.hint", crate::settings::KIT_FOLDER), th.t2);
         let Some(p) = &self.places else {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(16.0).color(th.acc));
+                widgets::spinner(ui, 16.0, th.acc);
                 widgets::text(ui, &tr!("ui.where.looking"), font(14.0), th.t2);
             });
             return;
@@ -310,7 +310,7 @@ impl App {
                 return;
             }
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(16.0).color(th.acc));
+                widgets::spinner(ui, 16.0, th.acc);
                 widgets::text(ui, &self.scan_status, font(14.0), th.t2);
             });
             for _ in 0..5 {
@@ -318,7 +318,7 @@ impl App {
                 let a = ((ui.input(|i| i.time) * 2.0).sin() * 0.5 + 0.5) as f32;
                 ui.painter().rect_filled(r, egui::Rounding::same(12.0), widgets::mix(th.card, th.cardh, a));
             }
-            ui.ctx().request_repaint();
+            widgets::tick(ui);
             return;
         }
         let wizard = self.wizard.is_some();

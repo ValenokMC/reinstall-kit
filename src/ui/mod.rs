@@ -125,6 +125,8 @@ pub struct App {
     settings_err: Option<String>,
     own_kit: Option<String>,
     hwnd: Option<isize>,
+    gfx: Gfx,
+    /// The Acrylic backdrop is on right now (only ever in a glass window).
     glass: bool,
     th: Theme,
     theme_pref: String,
@@ -167,17 +169,58 @@ pub struct App {
     closing: bool,
 }
 
+/// How the window is drawn, decided once before it opens.
+#[derive(Clone, Copy)]
+struct Gfx {
+    /// A transparent window with the Acrylic backdrop ("Transparency effects" in Settings, Windows 11 only).
+    glass: bool,
+    /// Safe graphics: an ordinary window and no window effects at all (not even the dark title bar).
+    safe: bool,
+    /// The window did not close properly last time, so this start is in safe graphics.
+    after_crash: bool,
+}
+
+/// Lies in the temp folder while a window is open; left behind, it means the last window did not close
+/// properly (a crash, a frozen video driver, the power went off). Holds the process id.
+fn window_flag() -> std::path::PathBuf {
+    std::env::temp_dir().join("ReinstallKit-window.flag")
+}
+
+fn gfx_mode(args: &[String], s: Option<&Settings>) -> Gfx {
+    // Another window that is still open holds the flag too: that is not a crash.
+    let after_crash = std::fs::read_to_string(window_flag())
+        .map(|t| t.trim().parse::<u32>().map_or(true, |pid| pid != std::process::id() && !sys::process_alive(pid)))
+        .unwrap_or(false);
+    let asked = args.iter().any(|a| a == "--safe-gfx")
+        || std::env::var("RK_SAFE_GFX").map_or(false, |v| v == "1")
+        || s.is_some_and(|s| s.safe_graphics);
+    let safe = asked || after_crash;
+    let glass = !safe && s.is_some_and(|s| s.glass) && sys::windows_build() >= 22621 && sys::transparency_on();
+    Gfx { glass, safe, after_crash }
+}
+
 pub fn run(args: Vec<String>) {
+    let mut s = Settings::load(&settings_path());
+    let gfx = gfx_mode(&args, s.as_ref());
+    if gfx.after_crash {
+        // The frosted glass is the first suspect: it stays off until it is switched on again.
+        if let Some(s) = s.as_mut().filter(|s| s.glass) {
+            s.glass = false;
+            let _ = s.save(&settings_path());
+        }
+    }
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Reinstall Kit")
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([980.0, 640.0])
-        .with_transparent(true);
+        .with_transparent(gfx.glass);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")) {
         vp = vp.with_icon(icon);
     }
     let opts = eframe::NativeOptions { viewport: vp, centered: true, ..Default::default() };
-    let _ = eframe::run_native("Reinstall Kit", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, args)))));
+    let _ = std::fs::write(window_flag(), std::process::id().to_string());
+    let _ = eframe::run_native("Reinstall Kit", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, args, gfx)))));
+    let _ = std::fs::remove_file(window_flag());
 }
 
 /// Reads settings.json. Ok(None) when there is no file yet; Err when it is there but unreadable.
@@ -331,15 +374,12 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>, gfx: Gfx) -> App {
         theme::setup_fonts(&cc.egui_ctx);
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
             _ => None,
         };
-        if let Some(h) = hwnd {
-            sys::apply_glass(h);
-        }
         let dir = app_dir();
         let own_kit = match (dir.file_name().map(|n| n.to_string_lossy().to_lowercase()), dir.parent()) {
             (Some(n), Some(up)) if n == "_kit" && up.join("files").is_dir() => Some(up.to_string_lossy().into_owned()),
@@ -361,6 +401,7 @@ impl App {
             settings_err,
             own_kit,
             hwnd,
+            gfx,
             glass: false,
             th: Theme::dark(),
             theme_pref,
@@ -420,8 +461,9 @@ impl App {
         };
         self.th = if dark { Theme::dark() } else { Theme::light() };
         theme::apply(&self.ctx, &self.th);
-        if let Some(h) = self.hwnd {
-            self.glass = sys::set_window_theme(h, dark, self.transparency);
+        // Window effects are set here only: at the start and when the theme really changes.
+        if let Some(h) = self.hwnd.filter(|_| !self.gfx.safe) {
+            self.glass = sys::set_window_theme(h, dark, self.gfx.glass, self.transparency);
         }
     }
     /// Follows the Windows theme and the transparency switch while the window is open.
@@ -496,7 +538,8 @@ impl App {
             return;
         }
         let (tx, rx) = channel();
-        let out = Out::new(tx, Some(self.ctx.clone()));
+        // No repaint per message: while a job runs the window looks in ten times a second (see update).
+        let out = Out::new(tx, None);
         self.log.clear();
         self.prog = (0, 0, String::new());
         self.bytes = (0, 0);
@@ -528,7 +571,7 @@ impl App {
             return;
         }
         let (tx, rx) = channel();
-        let out = Out::new(tx, Some(self.ctx.clone()));
+        let out = Out::new(tx, None);
         let s = self.settings.clone();
         self.scan_rx = Some(rx);
         self.scan_failed = false;
@@ -1100,6 +1143,10 @@ fn column(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = std::fs::remove_file(window_flag());
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if self.glass {
             [0.0, 0.0, 0.0, 0.0]
@@ -1111,7 +1158,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         self.watch_windows_theme();
-        ctx.request_repaint_after(Duration::from_millis(1500));
+        // At rest one frame in 1.5 s (to follow the Windows theme); while work runs, ten frames a second
+        // for its messages. Animations ask for at most 30 frames a second themselves (widgets::tick).
+        let busy = self.job.is_some() || self.scan_rx.is_some();
+        ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 1500 }));
         let focused = ctx.input(|i| i.focused);
         if focused && !self.focused && self.places_at.elapsed() > Duration::from_secs(10) && self.own_kit.is_none() {
             self.refresh_places(); // a disk may have been plugged in meanwhile
@@ -1119,6 +1169,9 @@ impl eframe::App for App {
         self.focused = focused;
         if self.first_frame {
             self.first_frame = false;
+            if self.gfx.after_crash {
+                self.toast(tr!("ui.gfx.crash"));
+            }
             let page = self.page_arg.clone();
             let fresh_install = self.settings.is_none() && self.settings_err.is_none() && self.own_kit.is_none();
             if self.selftest.is_some() || (fresh_install && (page.is_empty() || page == "wizard")) {
@@ -1179,7 +1232,8 @@ impl eframe::App for App {
         });
         self.draw_modal(ctx);
         if let Some((t, at)) = &self.toast {
-            if at.elapsed() < Duration::from_millis(2600) {
+            // A long notice stays longer.
+            if at.elapsed() < Duration::from_millis(if t.chars().count() > 60 { 7000 } else { 2600 }) {
                 modal::toast(ctx, &th, t);
                 ctx.request_repaint_after(Duration::from_millis(200));
             } else {

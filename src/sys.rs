@@ -470,20 +470,6 @@ pub fn balloon(title: &str, text: &str) {
     }
 }
 
-// ---- Window look ----------------------------------------------------------------
-/// Dark title bar and the Windows 11 frosted-glass backdrop. Returns false where glass is unavailable (Windows 10).
-pub fn apply_glass(hwnd: isize) -> bool {
-    unsafe {
-        let h = HWND(hwnd as *mut c_void);
-        let on: i32 = 1;
-        let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &on as *const i32 as *const c_void, 4);
-        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let _ = DwmExtendFrameIntoClientArea(h, &m);
-        let acrylic: i32 = 3;
-        DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &acrylic as *const i32 as *const c_void, 4).is_ok()
-    }
-}
-
 // ---- Window theme -----------------------------------------------------------------
 fn personalize(value: &str) -> Option<u32> {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
@@ -499,18 +485,43 @@ pub fn apps_use_light_theme() -> Option<bool> {
 pub fn transparency_on() -> bool {
     personalize("EnableTransparency").map(|v| v != 0).unwrap_or(true)
 }
-/// Paints the title bar dark or light and puts the Windows 11 Acrylic backdrop under the whole window when
-/// `glass` is asked for. Returns whether the backdrop is on (false on Windows 10, or when `glass` is false).
-pub fn set_window_theme(hwnd: isize, dark: bool, glass: bool) -> bool {
+/// Paints the title bar dark or light. In a window made transparent (`glass_window`) it also puts the
+/// Windows 11 Acrylic backdrop under the whole window when `glass` is asked for. Returns whether the backdrop
+/// is on (false on Windows 10, or when `glass` is false). An ordinary window gets the title bar only.
+pub fn set_window_theme(hwnd: isize, dark: bool, glass_window: bool, glass: bool) -> bool {
     unsafe {
         let h = HWND(hwnd as *mut c_void);
         let d: i32 = dark as i32;
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &d as *const i32 as *const c_void, 4);
+        if !glass_window {
+            return false;
+        }
         let kind: i32 = if glass { 3 } else { 1 };
         let on = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &kind as *const i32 as *const c_void, 4).is_ok() && glass;
         let edge = if on { -1 } else { 0 };
         let m = MARGINS { cxLeftWidth: edge, cxRightWidth: edge, cyTopHeight: edge, cyBottomHeight: edge };
         let _ = DwmExtendFrameIntoClientArea(h, &m);
         on
+    }
+}
+
+/// The Windows build number (22621 and later have the Acrylic backdrop); 0 when Windows does not say.
+pub fn windows_build() -> u32 {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Whether a process with this id is still running.
+pub fn process_alive(pid: u32) -> bool {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE.0 as u32
     }
 }

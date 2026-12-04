@@ -496,5 +496,11 @@
   "ui.set.notinkit": "What the kit does not hold",
   "ui.rst.stopped": "Restore stopped",
   "ui.rst.stopped.s": "What was done stays. You can run the restore again: what is done is skipped.",
-  "ui.picked.n": "Selected {0}"
+  "ui.picked.n": "Selected {0}",
+  "ui.set.glass": "Transparency effects",
+  "ui.set.glass.s": "Windows 11 frosted glass under the window. A little more work for the video card. Takes effect after the program restarts.",
+  "ui.set.glass.no": "Needs Windows 11 version 22H2 or later.",
+  "ui.set.glass.safe": "Safe graphics is on now: the window has no transparency and no effects.",
+  "ui.set.glass.restart": "Takes effect after the program restarts",
+  "ui.gfx.crash": "Last time the window did not close properly. It is open in safe graphics mode now."
 }

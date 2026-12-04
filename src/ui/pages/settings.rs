@@ -35,6 +35,26 @@ impl App {
             let cur = langs.iter().position(|t| *t == self.lang_pref).unwrap_or(0);
             lang_pick = widgets::segmented(ui, &th, &opts, cur);
         });
+        // Transparency effects: chosen before the window opens, so a change works at the next start.
+        if let Some(s) = &self.settings {
+            let want = s.glass;
+            let can = !self.gfx.safe && crate::sys::windows_build() >= 22621;
+            let sub = if self.gfx.safe {
+                tr!("ui.set.glass.safe")
+            } else if !can {
+                tr!("ui.set.glass.no")
+            } else {
+                tr!("ui.set.glass.s")
+            };
+            let mut flip = false;
+            widgets::setting_row(ui, &th, widgets::I_COLOR, &tr!("ui.set.glass"), &sub, |ui| {
+                flip = widgets::switch(ui, &th, want && can, can).clicked();
+            });
+            if flip {
+                self.save_pref(|s| s.glass = !want);
+                self.toast(tr!("ui.set.glass.restart"));
+            }
+        }
         if let Some(i) = lang_pick {
             self.lang_pref = langs[i].to_string();
             lang::init(&self.lang_pref);

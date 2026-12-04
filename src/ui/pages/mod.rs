@@ -1,5 +1,5 @@
 //! The pages of the window. Each one is a group of `impl App` methods; the state lives in `App`.
-mod home;
+pub(super) mod home;
 mod restore;
 mod settings;
 mod setup;

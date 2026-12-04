@@ -4,6 +4,8 @@
 //! background and kept in `places`, and saving checks the disks in the background before it asks anything.
 mod modal;
 mod pages;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod widgets;
 
@@ -16,9 +18,11 @@ use chrono::{DateTime, Local};
 use eframe::egui::{self, Align, Layout, Margin, Stroke};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+#[cfg(test)]
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use theme::{Theme, Tone};
@@ -118,8 +122,41 @@ struct Saving {
     done: Vec<Dest>,
 }
 
+/// What the window may touch outside itself. The real window touches all of it; the tests (`headless`)
+/// none of it: no disk checks or jobs in the background, no Windows theme polling, no marker files, no
+/// Task Scheduler, and settings in a file of their own.
+struct Env {
+    headless: bool,
+    settings_file: PathBuf,
+    /// Task Scheduler may be changed when settings are saved (not with RK_NO_SCHEDULER=1).
+    scheduler: bool,
+    /// How a place for copies is looked up (disk::resolve in the real window).
+    resolve: fn(&str) -> Place,
+}
+impl Env {
+    fn real() -> Env {
+        Env { headless: false, settings_file: settings_path(), scheduler: scheduler_allowed(std::env::var("RK_NO_SCHEDULER").ok().as_deref()), resolve: disk::resolve }
+    }
+}
+
+/// What the window starts with.
+struct Start {
+    args: Vec<String>,
+    gfx: Gfx,
+    hwnd: Option<isize>,
+    settings: Result<Option<Settings>, String>,
+    own_kit: Option<String>,
+    light_sys: bool,
+    transparency: bool,
+    env: Env,
+}
+
 pub struct App {
     ctx: egui::Context,
+    env: Env,
+    /// In the tests: the job's channel, to feed it messages.
+    #[cfg(test)]
+    fake_tx: Option<Sender<Msg>>,
     settings: Option<Settings>,
     /// settings.json is there but could not be read: shown, and never overwritten.
     settings_err: Option<String>,
@@ -169,6 +206,11 @@ pub struct App {
     closing: bool,
 }
 
+// disk::current is meant for the core branch (showing a place as it is spelled now); the window looks
+// places up in the background instead. This keeps the build free of a dead-code warning until the
+// merge uses or removes it.
+const _: fn(&str) -> String = disk::current;
+
 /// How the window is drawn, decided once before it opens.
 #[derive(Clone, Copy)]
 struct Gfx {
@@ -186,26 +228,73 @@ fn window_flag() -> std::path::PathBuf {
     std::env::temp_dir().join("ReinstallKit-window.flag")
 }
 
-fn gfx_mode(args: &[String], s: Option<&Settings>) -> Gfx {
-    // Another window that is still open holds the flag too: that is not a crash.
-    let after_crash = std::fs::read_to_string(window_flag())
-        .map(|t| t.trim().parse::<u32>().map_or(true, |pid| pid != std::process::id() && !sys::process_alive(pid)))
-        .unwrap_or(false);
-    let asked = args.iter().any(|a| a == "--safe-gfx")
-        || std::env::var("RK_SAFE_GFX").map_or(false, |v| v == "1")
-        || s.is_some_and(|s| s.safe_graphics);
+/// What the system says when the window is about to open.
+struct GfxInput<'a> {
+    args: &'a [String],
+    /// RK_SAFE_GFX
+    env_safe: Option<&'a str>,
+    settings: Option<&'a Settings>,
+    /// The text of the window flag, when the flag file is there.
+    flag: Option<&'a str>,
+    my_pid: u32,
+    windows_build: u32,
+    transparency: bool,
+}
+
+/// Decides how the window is drawn. `alive` tells whether a process id is still running.
+fn gfx_decide(i: &GfxInput, alive: impl Fn(u32) -> bool) -> Gfx {
+    // A flag left by a window that is still open (another copy of the program) is not a crash.
+    let after_crash = i.flag.map_or(false, |t| t.trim().parse::<u32>().map_or(true, |pid| pid != i.my_pid && !alive(pid)));
+    let asked = i.args.iter().any(|a| a == "--safe-gfx") || i.env_safe.map_or(false, |v| v.trim() == "1") || i.settings.is_some_and(|s| s.safe_graphics);
     let safe = asked || after_crash;
-    let glass = !safe && s.is_some_and(|s| s.glass) && sys::windows_build() >= 22621 && sys::transparency_on();
+    let glass = !safe && i.settings.is_some_and(|s| s.glass) && i.windows_build >= 22621 && i.transparency;
     Gfx { glass, safe, after_crash }
+}
+
+/// After a crash the frosted glass, the first suspect, stays off until it is switched on again.
+/// Returns whether the settings were changed (and so have to be saved).
+fn glass_off_after_crash(gfx: &Gfx, s: Option<&mut Settings>) -> bool {
+    match s {
+        Some(s) if gfx.after_crash && s.glass => {
+            s.glass = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Task Scheduler may be changed unless RK_NO_SCHEDULER=1 (test runs next to a real install).
+fn scheduler_allowed(no_scheduler: Option<&str>) -> bool {
+    no_scheduler.map_or(true, |v| v.trim() != "1")
+}
+
+/// "auto" follows Windows; anything else unknown is treated as "auto" too.
+fn is_dark(pref: &str, windows_light: bool) -> bool {
+    match pref {
+        "light" => false,
+        "dark" => true,
+        _ => !windows_light,
+    }
 }
 
 pub fn run(args: Vec<String>) {
     let mut s = Settings::load(&settings_path());
-    let gfx = gfx_mode(&args, s.as_ref());
-    if gfx.after_crash {
-        // The frosted glass is the first suspect: it stays off until it is switched on again.
-        if let Some(s) = s.as_mut().filter(|s| s.glass) {
-            s.glass = false;
+    let flag = std::fs::read_to_string(window_flag()).ok();
+    let env_safe = std::env::var("RK_SAFE_GFX").ok();
+    let gfx = gfx_decide(
+        &GfxInput {
+            args: &args,
+            env_safe: env_safe.as_deref(),
+            settings: s.as_ref(),
+            flag: flag.as_deref(),
+            my_pid: std::process::id(),
+            windows_build: sys::windows_build(),
+            transparency: sys::transparency_on(),
+        },
+        sys::process_alive,
+    );
+    if glass_off_after_crash(&gfx, s.as_mut()) {
+        if let Some(s) = &s {
             let _ = s.save(&settings_path());
         }
     }
@@ -240,10 +329,6 @@ fn load_settings() -> Result<Option<Settings>, String> {
         },
     };
     Err(why)
-}
-
-fn no_scheduler() -> bool {
-    std::env::var("RK_NO_SCHEDULER").map(|v| v.trim() == "1").unwrap_or(false)
 }
 
 /// "сегодня в 13:02", "вчера в 13:02", "02.12.2026 в 13:02".
@@ -385,7 +470,22 @@ impl App {
             (Some(n), Some(up)) if n == "_kit" && up.join("files").is_dir() => Some(up.to_string_lossy().into_owned()),
             _ => None,
         };
-        let (settings, settings_err) = match load_settings() {
+        let start = Start {
+            args,
+            gfx,
+            hwnd,
+            settings: load_settings(),
+            own_kit,
+            light_sys: sys::apps_use_light_theme().unwrap_or(true),
+            transparency: sys::transparency_on(),
+            env: Env::real(),
+        };
+        App::with(cc.egui_ctx.clone(), start)
+    }
+
+    fn with(ctx: egui::Context, st: Start) -> App {
+        let Start { args, gfx, hwnd, settings, own_kit, light_sys, transparency, env } = st;
+        let (settings, settings_err) = match settings {
             Ok(s) => (s, None),
             Err(e) => (None, Some(e)),
         };
@@ -396,7 +496,10 @@ impl App {
         rst_on[8] = false; // Wi-Fi and drivers are optional: off unless asked for
         rst_on[9] = false;
         let mut app = App {
-            ctx: cc.egui_ctx.clone(),
+            ctx,
+            env,
+            #[cfg(test)]
+            fake_tx: None,
             settings,
             settings_err,
             own_kit,
@@ -406,8 +509,8 @@ impl App {
             th: Theme::dark(),
             theme_pref,
             lang_pref,
-            light_sys: sys::apps_use_light_theme().unwrap_or(true),
-            transparency: sys::transparency_on(),
+            light_sys,
+            transparency,
             theme_checked: Instant::now(),
             page: Page::Home,
             wizard: None,
@@ -454,11 +557,7 @@ impl App {
 
     // ---- Theme ------------------------------------------------------------------------
     fn apply_theme(&mut self) {
-        let dark = match self.theme_pref.as_str() {
-            "light" => false,
-            "dark" => true,
-            _ => !self.light_sys,
-        };
+        let dark = is_dark(&self.theme_pref, self.light_sys);
         self.th = if dark { Theme::dark() } else { Theme::light() };
         theme::apply(&self.ctx, &self.th);
         // Window effects are set here only: at the start and when the theme really changes.
@@ -468,7 +567,7 @@ impl App {
     }
     /// Follows the Windows theme and the transparency switch while the window is open.
     fn watch_windows_theme(&mut self) {
-        if self.theme_checked.elapsed() < Duration::from_millis(1500) {
+        if self.env.headless || self.theme_checked.elapsed() < Duration::from_millis(1500) {
             return;
         }
         self.theme_checked = Instant::now();
@@ -483,7 +582,7 @@ impl App {
 
     // ---- Places for copies (in the background) -----------------------------------------
     fn refresh_places(&mut self) {
-        if self.places_rx.is_some() {
+        if self.places_rx.is_some() || self.env.headless {
             return;
         }
         let dests = self.settings.as_ref().map(|s| s.dests()).unwrap_or_default();
@@ -538,6 +637,10 @@ impl App {
             return;
         }
         let (tx, rx) = channel();
+        #[cfg(test)]
+        {
+            self.fake_tx = Some(tx.clone());
+        }
         // No repaint per message: while a job runs the window looks in ten times a second (see update).
         let out = Out::new(tx, None);
         self.log.clear();
@@ -546,6 +649,9 @@ impl App {
         self.details = false;
         self.done = None;
         self.job = Some(Job { kind, rx, stop: out.stop_flag(), stopping: false, bytes_from: None });
+        if self.env.headless {
+            return; // the tests send the messages themselves
+        }
         // The user is waiting: normal priority (the scheduled run in --auto stays gentle).
         std::thread::spawn(move || job(out));
     }
@@ -567,7 +673,7 @@ impl App {
     }
 
     fn start_scan(&mut self) {
-        if self.scan_rx.is_some() {
+        if self.scan_rx.is_some() || self.env.headless {
             return;
         }
         let (tx, rx) = channel();
@@ -762,15 +868,24 @@ impl App {
             return;
         }
         let (tx, rx) = channel();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let checks: Vec<(String, Place)> = list.into_iter().map(|p| {
-                let r = disk::resolve(&p);
-                (p, r)
-            }).collect();
-            let _ = tx.send(checks);
-            ctx.request_repaint();
-        });
+        let resolve = self.env.resolve;
+        let check = move || {
+            list.into_iter()
+                .map(|p| {
+                    let r = resolve(&p);
+                    (p, r)
+                })
+                .collect::<Vec<(String, Place)>>()
+        };
+        if self.env.headless {
+            let _ = tx.send(check());
+        } else {
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(check());
+                ctx.request_repaint();
+            });
+        }
         self.save_rx = Some(rx);
     }
     fn continue_save(&mut self) {
@@ -812,7 +927,8 @@ impl App {
         }
     }
     fn mark_confirmed(&mut self, place: String) {
-        if let Err(e) = disk::mark(&place) {
+        let marked = if self.env.headless { Ok(()) } else { disk::mark(&place) };
+        if let Err(e) = marked {
             self.saving = None;
             self.error(tr!("ui.err.mark.t"), tr!("wiz.err.mark", place, e));
             return;
@@ -846,14 +962,14 @@ impl App {
                 s.inventory.set(r.inv_id.as_deref().unwrap_or_default(), r.on);
             }
         }
-        if let Err(e) = s.save(&settings_path()) {
+        if let Err(e) = s.save(&self.env.settings_file) {
             self.error(tr!("ui.err.save.t"), tr!("wiz.err.save", e));
             return;
         }
         lang::init(&s.language);
         // Task Scheduler: never from a self-test, never when RK_NO_SCHEDULER=1 (test runs next to a real install).
         let mut task_err = None;
-        if !self.selftest_close && !no_scheduler() {
+        if !self.selftest_close && self.env.scheduler {
             if s.schedule.enabled {
                 if let Err(e) = sys::schedule_daily(&s.schedule.time) {
                     task_err = Some(e);
@@ -883,7 +999,7 @@ impl App {
     fn save_pref(&mut self, f: impl FnOnce(&mut Settings)) {
         if let Some(s) = &mut self.settings {
             f(s);
-            if let Err(e) = s.save(&settings_path()) {
+            if let Err(e) = s.save(&self.env.settings_file) {
                 self.error(tr!("ui.err.save.t"), tr!("wiz.err.save", e));
             }
         }
@@ -1156,6 +1272,13 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+impl App {
+    /// One frame of the whole window (the tests call it without a window).
+    fn frame(&mut self, ctx: &egui::Context) {
         self.poll();
         self.watch_windows_theme();
         // At rest one frame in 1.5 s (to follow the Windows theme); while work runs, ten frames a second
@@ -1210,14 +1333,15 @@ impl eframe::App for App {
                     ui.add_enabled_ui(enabled, |ui| self.nav(ui));
                 });
         }
-        if self.wizard.is_some() || (self.dirty && matches!(self.page, Page::What | Page::Where | Page::When)) {
+        let restore_bar = self.wizard.is_none() && self.page == Page::Restore;
+        if self.wizard.is_some() || restore_bar || (self.dirty && matches!(self.page, Page::What | Page::Where | Page::When)) {
             egui::TopBottomPanel::bottom("foot")
                 .show_separator_line(false)
                 .frame(egui::Frame::none().fill(th.footbg).inner_margin(Margin::symmetric(32.0, 12.0)))
                 .show(ctx, |ui| {
                     let r = ui.max_rect();
                     ui.painter().hline(r.x_range().expand(32.0), r.top() - 12.0, Stroke::new(1.0_f32, th.gs));
-                    ui.add_enabled_ui(enabled, |ui| self.footer(ui));
+                    ui.add_enabled_ui(enabled, |ui| if restore_bar { self.restore_footer(ui) } else { self.footer(ui) });
                 });
         }
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {

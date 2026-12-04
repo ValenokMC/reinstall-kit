@@ -68,7 +68,7 @@ impl Theme {
             ondan: rgb(43, 10, 6),
             ok: rgb(108, 203, 138),
             warn: rgb(242, 198, 97),
-            err: rgb(255, 143, 134),
+            err: rgb(255, 156, 148),
             okbg: rgba(108, 203, 138, 38),
             warnbg: rgba(242, 198, 97, 36),
             errbg: rgba(255, 143, 134, 38),
@@ -247,4 +247,70 @@ pub fn apply(ctx: &egui::Context, th: &Theme) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, th.t2);
     style.visuals = v;
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Theme, Tone};
+    use eframe::egui::Color32;
+
+    /// A translucent (premultiplied) colour laid over an opaque one, the way egui blends.
+    fn over(top: Color32, under: Color32) -> Color32 {
+        let k = 1.0 - top.a() as f32 / 255.0;
+        let c = |t: u8, u: u8| (t as f32 + u as f32 * k).round().min(255.0) as u8;
+        Color32::from_rgb(c(top.r(), under.r()), c(top.g(), under.g()), c(top.b(), under.b()))
+    }
+    /// WCAG 2 relative luminance and contrast ratio.
+    fn lum(c: Color32) -> f64 {
+        let ch = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn text_contrast_is_at_least_4_5_to_1() {
+        for th in [Theme::dark(), Theme::light()] {
+            let name = if th.dark { "dark" } else { "light" };
+            let base = th.solid;
+            // Every surface text sits on, as it ends up on screen over the plain background.
+            let surfaces = [
+                ("background", base),
+                ("panel", over(th.g1, base)),
+                ("panel (lower edge)", over(th.g2, base)),
+                ("card", over(th.card, base)),
+                ("card on a panel", over(th.card, over(th.g1, base))),
+                ("hovered row", over(th.cardh, over(th.g1, base))),
+                ("selected nav item", over(th.navsel, base)),
+                ("control", over(th.ctl, over(th.g1, base))),
+                ("footer", over(th.footbg, base)),
+                ("log", over(th.logbg, over(th.g1, base))),
+                ("dialog", th.modal),
+                ("dialog footer", over(th.footbg, th.modal)),
+            ];
+            for (what, bg) in surfaces {
+                for (text, fg) in [("text", th.t), ("secondary text", th.t2)] {
+                    let c = contrast(fg, bg);
+                    assert!(c >= 4.5, "{name}: {text} on {what}: {c:.2}:1");
+                }
+            }
+            // State colours on their own tinted background, and text on filled buttons.
+            for tone in [Tone::Ok, Tone::Warn, Tone::Err, Tone::Acc] {
+                let (fg, bg) = th.tone(tone);
+                let c = contrast(fg, over(bg, over(th.g1, base)));
+                assert!(c >= 4.5, "{name}: {tone:?} on its background: {c:.2}:1");
+            }
+            assert!(contrast(th.onacc, th.acc) >= 4.5, "{name}: text on the accent button");
+            assert!(contrast(th.ondan, th.dan) >= 4.5, "{name}: text on the danger button");
+        }
+    }
 }

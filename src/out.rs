@@ -7,6 +7,8 @@ pub enum Msg {
     Line(String),
     Progress(usize, usize, String),
     /// Bytes copied so far and bytes planned for the whole job (total 0 = not known yet).
+    /// Sent by update/restore from the core branch; the window already shows it.
+    #[allow(dead_code)]
     Bytes(u64, u64),
     Status(String),
     Scan(Box<crate::scan::ScanResult>),
@@ -37,6 +39,7 @@ impl Out {
     pub fn progress(&self, i: usize, n: usize, label: &str) {
         self.send(Msg::Progress(i, n, label.to_string()));
     }
+    #[allow(dead_code)] // called by update/restore from the core branch
     pub fn bytes(&self, done: u64, total: u64) {
         self.send(Msg::Bytes(done, total));
     }
@@ -48,6 +51,7 @@ impl Out {
         self.stop.clone()
     }
     /// Checked by the job between files; a stopped job finishes the current file and ends with code 4.
+    #[allow(dead_code)] // checked by update/restore from the core branch
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }

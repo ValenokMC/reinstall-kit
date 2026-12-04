@@ -64,13 +64,85 @@ pub fn fmt_size(b: u64) -> String {
     }
 }
 
+/// The language is one for the whole program: tests that switch it or read texts take turns.
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    fn keys(text: &str) -> BTreeSet<String> {
+        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).expect("valid JSON");
+        map.keys().cloned().collect()
+    }
+
     #[test]
     fn sizes_reach_terabytes() {
+        let _l = super::test_lock();
         super::init("ru");
         assert_eq!(super::fmt_size(6327 * 1024 * 1024 * 1024), "6,2 ТБ");
         assert_eq!(super::fmt_size(55_600 * 1024 * 1024), "54,3 ГБ");
+        assert_eq!(super::fmt_size(300 * 1024 * 1024), "300 МБ");
         assert_eq!(super::fmt_size(500), "1 КБ");
+        assert_eq!(super::fmt_size(0), "0 КБ");
+        super::init("en");
+        assert_eq!(super::fmt_size(6327 * 1024 * 1024 * 1024), "6.2 TB");
+        assert_eq!(super::fmt_size(8 * 1024 * 1024 * 1024 * 1024), "8.0 TB");
+        super::init("ru");
+    }
+
+    #[test]
+    fn both_languages_have_the_same_keys() {
+        let (ru, en) = (keys(super::RU), keys(super::EN));
+        let only_ru: Vec<_> = ru.difference(&en).collect();
+        let only_en: Vec<_> = en.difference(&ru).collect();
+        assert!(only_ru.is_empty() && only_en.is_empty(), "only in ru.json: {only_ru:?}; only in en.json: {only_en:?}");
+        for (name, text) in [("ru", super::RU), ("en", super::EN)] {
+            let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).unwrap();
+            for (k, v) in map {
+                assert!(v.as_str().is_some_and(|s| !s.trim().is_empty()), "{name}.json: {k} is empty");
+            }
+        }
+    }
+
+    /// Every key written out in the code as tr!("...") is in both files.
+    #[test]
+    fn every_key_used_in_the_code_exists() {
+        let (ru, en) = (keys(super::RU), keys(super::EN));
+        let mut missing = vec![];
+        let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().map_or(true, |x| x != "rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&p).unwrap();
+                for (i, _) in src.match_indices("tr!(\"") {
+                    // Not the end of another macro's name (include_str!).
+                    if src[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let rest = &src[i + 5..];
+                    let Some(end) = rest.find('"') else { continue };
+                    let key = &rest[..end];
+                    if !key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_') || !key.chars().any(|c| c.is_ascii_lowercase()) {
+                        continue;
+                    }
+                    if !ru.contains(key) || !en.contains(key) {
+                        missing.push(format!("{}: {key}", p.file_name().unwrap().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "keys missing from ru.json/en.json: {missing:?}");
     }
 }

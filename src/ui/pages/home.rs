@@ -20,6 +20,59 @@ pub struct Verdict {
     pub fix: Option<String>,
 }
 
+/// Which verdict the home page shows; the place is the index of the one it is about.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum VerdictKind {
+    BadSettings,
+    NotSet,
+    Checking,
+    NoDest,
+    Unmarked(usize),
+    Many(usize),
+    AllOffline,
+    Offline(usize),
+    Stale(usize),
+    New,
+    Ok,
+}
+
+/// The worst state of all places wins: no marker / several markers, then nothing connected, then one
+/// not connected, then a copy older than two days, then never made, otherwise all is well.
+/// `places`: None while they are being checked; for each place its state and when it was last updated.
+pub fn verdict_kind(bad_settings: bool, have_settings: bool, places: Option<&[(&Place, Option<SystemTime>)]>, now: SystemTime) -> VerdictKind {
+    if bad_settings {
+        return VerdictKind::BadSettings;
+    }
+    if !have_settings {
+        return VerdictKind::NotSet;
+    }
+    let Some(list) = places else { return VerdictKind::Checking };
+    if list.is_empty() {
+        return VerdictKind::NoDest;
+    }
+    if let Some(i) = list.iter().position(|(p, _)| matches!(p, Place::Unmarked(_))) {
+        return VerdictKind::Unmarked(i);
+    }
+    if let Some(i) = list.iter().position(|(p, _)| matches!(p, Place::Many(_))) {
+        return VerdictKind::Many(i);
+    }
+    let ready = |p: &Place| matches!(p, Place::Ready(_));
+    if !list.iter().any(|(p, _)| ready(p)) {
+        return VerdictKind::AllOffline;
+    }
+    if let Some(i) = list.iter().position(|(p, _)| **p == Place::Offline) {
+        return VerdictKind::Offline(i);
+    }
+    let old = |t: &Option<SystemTime>| t.map_or(false, |t| now.duration_since(t).unwrap_or_default() > STALE);
+    if let Some(i) = list.iter().position(|(p, t)| ready(p) && old(t)) {
+        return VerdictKind::Stale(i);
+    }
+    if list.iter().any(|(p, t)| ready(p) && t.is_none()) {
+        return VerdictKind::New;
+    }
+    VerdictKind::Ok
+}
+
 /// One line per place under the verdict.
 struct PlaceLine {
     tone: Tone,
@@ -61,49 +114,47 @@ impl App {
     /// The state of the kit as one verdict: the worst of all places.
     pub fn verdict(&self) -> Verdict {
         let v = |tone, icon: Option<char>, title: String, sub: String| Verdict { tone, icon, title, sub, fix: None };
-        if let Some(e) = &self.settings_err {
-            return v(Tone::Err, Some(widgets::I_ERR), tr!("ui.bad.t"), tr!("ui.bad.s", settings_path().display(), e));
-        }
-        let Some(s) = &self.settings else {
-            return v(Tone::Acc, Some(widgets::I_INFO), tr!("st.none.t"), tr!("st.none.s"));
-        };
-        let Some(p) = &self.places else {
-            return v(Tone::Neutral, None, tr!("ui.v.checking"), tr!("ui.v.checking.s"));
-        };
-        if p.list.is_empty() {
-            return v(Tone::Acc, Some(widgets::I_INFO), tr!("st.none.t"), tr!("ui.v.nodest"));
-        }
-        let next = if s.schedule.enabled { tr!("ui.v.next", s.schedule.time) } else { tr!("ui.v.manual") };
-        let name = |i: &super::super::PlaceInfo| match &i.place {
-            Place::Ready(path) => place_name(path, i.drive.as_ref()),
-            _ => place_name(&i.configured, i.drive.as_ref()),
-        };
-        // Worst first: no marker / several markers, then not connected, then old, then never made.
-        if let Some(i) = p.list.iter().find(|i| matches!(i.place, Place::Unmarked(_))) {
-            let mut out = v(Tone::Err, Some(widgets::I_ERR), tr!("ui.v.nomark.t"), tr!("ui.v.nomark.s", name(i)));
-            out.fix = Some(i.configured.clone());
-            return out;
-        }
-        if let Some(i) = p.list.iter().find(|i| matches!(i.place, Place::Many(_))) {
-            let found = if let Place::Many(f) = &i.place { f.join(", ") } else { String::new() };
-            return v(Tone::Err, Some(widgets::I_ERR), tr!("ui.v.nomark.t"), tr!("ui.v.many.s", name(i), found));
-        }
-        let ready: Vec<_> = p.list.iter().filter(|i| matches!(i.place, Place::Ready(_))).collect();
-        if ready.is_empty() {
-            return v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.offline.all.t"), tr!("ui.v.offline.all.s"));
-        }
-        if let Some(i) = p.list.iter().find(|i| i.place == Place::Offline) {
-            return v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.attention"), tr!("ui.v.offline.s", name(i)));
-        }
         let now = SystemTime::now();
-        if let Some(i) = ready.iter().find(|i| i.updated.map(|t| now.duration_since(t).unwrap_or_default() > STALE).unwrap_or(false)) {
-            return v(Tone::Warn, Some(widgets::I_WARN), tr!("st.stale.t"), tr!("ui.v.stale.s", name(i), when(i.updated.unwrap_or(now))));
+        let states: Option<Vec<(&Place, Option<SystemTime>)>> = self.places.as_ref().map(|p| p.list.iter().map(|i| (&i.place, i.updated)).collect());
+        let kind = verdict_kind(self.settings_err.is_some(), self.settings.is_some(), states.as_deref(), now);
+        let list = self.places.as_ref().map(|p| p.list.as_slice()).unwrap_or_default();
+        let name = |n: usize| {
+            let i = &list[n];
+            match &i.place {
+                Place::Ready(path) => place_name(path, i.drive.as_ref()),
+                _ => place_name(&i.configured, i.drive.as_ref()),
+            }
+        };
+        match kind {
+            VerdictKind::BadSettings => {
+                let e = self.settings_err.clone().unwrap_or_default();
+                v(Tone::Err, Some(widgets::I_ERR), tr!("ui.bad.t"), tr!("ui.bad.s", settings_path().display(), e))
+            }
+            VerdictKind::NotSet => v(Tone::Acc, Some(widgets::I_INFO), tr!("st.none.t"), tr!("st.none.s")),
+            VerdictKind::Checking => v(Tone::Neutral, None, tr!("ui.v.checking"), tr!("ui.v.checking.s")),
+            VerdictKind::NoDest => v(Tone::Acc, Some(widgets::I_INFO), tr!("st.none.t"), tr!("ui.v.nodest")),
+            VerdictKind::Unmarked(i) => {
+                let mut out = v(Tone::Err, Some(widgets::I_ERR), tr!("ui.v.nomark.t"), tr!("ui.v.nomark.s", name(i)));
+                out.fix = Some(list[i].configured.clone());
+                out
+            }
+            VerdictKind::Many(i) => {
+                let found = if let Place::Many(f) = &list[i].place { f.join(", ") } else { String::new() };
+                v(Tone::Err, Some(widgets::I_ERR), tr!("ui.v.nomark.t"), tr!("ui.v.many.s", name(i), found))
+            }
+            VerdictKind::AllOffline => v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.offline.all.t"), tr!("ui.v.offline.all.s")),
+            VerdictKind::Offline(i) => v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.attention"), tr!("ui.v.offline.s", name(i))),
+            VerdictKind::Stale(i) => v(Tone::Warn, Some(widgets::I_WARN), tr!("st.stale.t"), tr!("ui.v.stale.s", name(i), when(list[i].updated.unwrap_or(now)))),
+            VerdictKind::New => v(Tone::Acc, Some(widgets::I_INFO), tr!("ui.v.new.t"), tr!("ui.v.new.s")),
+            VerdictKind::Ok => {
+                let next = match &self.settings {
+                    Some(s) if s.schedule.enabled => tr!("ui.v.next", s.schedule.time),
+                    _ => tr!("ui.v.manual"),
+                };
+                let last = list.iter().filter(|i| matches!(i.place, Place::Ready(_))).filter_map(|i| i.updated).min().unwrap_or(now);
+                v(Tone::Ok, Some(widgets::I_CHECK), tr!("ui.v.ok.t"), format!("{} {}", tr!("ui.v.ok.s", when(last)), next))
+            }
         }
-        if ready.iter().any(|i| i.updated.is_none()) {
-            return v(Tone::Acc, Some(widgets::I_INFO), tr!("ui.v.new.t"), tr!("ui.v.new.s"));
-        }
-        let last = ready.iter().filter_map(|i| i.updated).min().unwrap_or(now);
-        v(Tone::Ok, Some(widgets::I_CHECK), tr!("ui.v.ok.t"), format!("{} {}", tr!("ui.v.ok.s", when(last)), next))
     }
 
     pub(in super::super) fn home(&mut self, ui: &mut egui::Ui) {

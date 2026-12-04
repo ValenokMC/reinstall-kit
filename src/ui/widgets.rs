@@ -321,13 +321,15 @@ pub fn segmented(ui: &mut Ui, th: &Theme, options: &[String], chosen: usize) -> 
     let gs: Vec<Arc<Galley>> =
         options.iter().enumerate().map(|(i, o)| galley(ui, o, if i == chosen { semi(14.0) } else { font(14.0) }, if i == chosen { th.onacc } else { th.t })).collect();
     let w: f32 = gs.iter().map(|g| g.size().x + 24.0).sum::<f32>() + 4.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+    // The segments take their ids from this control's own: two controls may offer the same word
+    // ("As in Windows" for the theme and for the language).
+    let (rect, base) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
     ui.painter().rect(rect, Rounding::same(9.0), th.ctl, Stroke::new(1.0_f32, th.ctls));
     let mut x = rect.left() + 2.0;
     let mut out = None;
     for (i, g) in gs.into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(g.size().x + 24.0, 32.0));
-        let resp = ui.interact(r, ui.id().with(("seg", options[i].as_str())), Sense::click());
+        let resp = ui.interact(r, base.id.with(("seg", i)), Sense::click());
         if i == chosen {
             ui.painter().rect_filled(r, Rounding::same(7.0), th.acc);
         } else if resp.hovered() {

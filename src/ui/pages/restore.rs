@@ -26,6 +26,23 @@ impl App {
             self.kit_card(ui, kit.as_deref());
         }
         let busy = self.job.is_some();
+        // What is going on comes first, so it is in view without scrolling.
+        let running = self.job.as_ref().map(|j| !j.kind.on_home()).unwrap_or(false);
+        let finished = self.done.as_ref().map(|d| !d.kind.on_home()).unwrap_or(false);
+        if running {
+            widgets::glass(ui, &th, 16.0, 20.0, |ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.horizontal(|ui| {
+                    widgets::spinner(ui, 18.0, th.acc);
+                    let t = if self.job.as_ref().map(|j| j.kind == JobKind::RestoreDry).unwrap_or(false) { tr!("ui.rst.run.dry") } else { tr!("ui.rst.run") };
+                    widgets::text(ui, &t, semi(16.0), th.t);
+                });
+                self.run_block(ui);
+                self.log_view(ui, 260.0);
+            });
+        } else if finished {
+            self.restore_result(ui);
+        }
         // Steps.
         let (cols, w) = widgets::columns(ui.available_width(), 300.0, 12.0, GROUPS.len());
         for chunk in GROUPS.chunks(cols) {
@@ -56,37 +73,28 @@ impl App {
             });
         }
         widgets::banner(ui, &th, Tone::Acc, &tr!("ui.rst.safe"));
-        let n = self.rst_on.iter().filter(|b| **b).count();
-        let can = kit.is_some() && n > 0 && !busy;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if widgets::button(ui, &th, Kind::Primary, Some(widgets::I_VIEW), &tr!("rst.dlg.dry"), can).clicked() {
-                self.start_restore(true);
-            }
-            if widgets::button(ui, &th, Kind::DangerOutline, None, &tr!("ui.rst.real"), can).clicked() {
-                self.open_modal(Modal::Restore { ack: false });
-            }
-            widgets::text(ui, &tr!("ui.rst.count", n, restore::STEPS.len()), font(14.0), th.t2);
-        });
-        let running = self.job.as_ref().map(|j| !j.kind.on_home()).unwrap_or(false);
-        let finished = self.done.as_ref().map(|d| !d.kind.on_home()).unwrap_or(false);
-        if running {
-            widgets::glass(ui, &th, 16.0, 20.0, |ui| {
-                ui.spacing_mut().item_spacing.y = 12.0;
-                ui.horizontal(|ui| {
-                    widgets::spinner(ui, 18.0, th.acc);
-                    let t = if self.job.as_ref().map(|j| j.kind == JobKind::RestoreDry).unwrap_or(false) { tr!("ui.rst.run.dry") } else { tr!("ui.rst.run") };
-                    widgets::text(ui, &t, semi(16.0), th.t);
-                });
-                self.run_block(ui);
-                self.log_view(ui, 260.0);
-            });
-        } else if finished {
-            self.restore_result(ui);
-        }
         if self.own_kit.is_some() {
             widgets::para(ui, &tr!("ui.rst.kit.note"), th.t2);
         }
+    }
+
+    /// The bar at the bottom of the window: how many steps, "Only show" and "Restore…" (always in view).
+    pub(in super::super) fn restore_footer(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let n = self.rst_on.iter().filter(|b| **b).count();
+        let can = self.kit().is_some() && n > 0 && self.job.is_none();
+        ui.horizontal(|ui| {
+            widgets::text(ui, &tr!("ui.rst.count", n, restore::STEPS.len()), font(14.0), th.t2);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if widgets::button(ui, &th, Kind::Primary, Some(widgets::I_VIEW), &tr!("rst.dlg.dry"), can).clicked() {
+                    self.start_restore(true);
+                }
+                if widgets::button(ui, &th, Kind::DangerOutline, None, &tr!("ui.rst.real"), can).clicked() {
+                    self.open_modal(Modal::Restore { ack: false });
+                }
+            });
+        });
     }
 
     fn kit_card(&mut self, ui: &mut egui::Ui, kit: Option<&str>) {

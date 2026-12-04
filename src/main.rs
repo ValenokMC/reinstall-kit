@@ -5,6 +5,8 @@
 
 mod check;
 mod disk;
+#[cfg(test)]
+mod e2e;
 mod lang;
 mod out;
 mod restore;
@@ -12,6 +14,8 @@ mod scan;
 mod settings;
 mod sync;
 mod sys;
+#[cfg(test)]
+mod testkit;
 mod ui;
 mod update;
 
@@ -20,21 +24,35 @@ use settings::Settings;
 use std::io::Write;
 use std::sync::mpsc::channel;
 
-/// Runs a job without a window and returns its exit code and everything it reported.
-fn headless(job: impl FnOnce(Out) -> i32) -> (i32, Vec<Msg>) {
+/// Runs a job without a window and returns its exit code. Its lines go to standard output as they come
+/// (visible when the output is redirected to a file or a pipe); the other messages (notifications) are returned.
+fn headless(job: impl FnOnce(Out) -> i32 + Send) -> (i32, Vec<Msg>) {
     let (tx, rx) = channel();
-    let code = job(Out::new(tx, None));
-    (code, rx.try_iter().collect())
-}
-
-/// Prints the report to standard output (visible when the output is redirected to a file or a pipe).
-fn print(msgs: &[Msg]) {
-    let mut o = std::io::stdout();
-    for m in msgs {
-        if let Msg::Line(s) = m {
-            let _ = writeln!(o, "{}", s);
+    let out = Out::new(tx, None);
+    sys::stop_on_ctrl_c(out.stop_flag());
+    std::thread::scope(|s| {
+        let h = s.spawn(move || job(out));
+        let mut o = std::io::stdout();
+        let mut rest = vec![];
+        let mut last = std::time::Instant::now();
+        for m in rx {
+            match m {
+                Msg::Line(l) => {
+                    let _ = writeln!(o, "{}", l);
+                }
+                // a long copy says now and then how far it is, so a log file shows it was alive
+                Msg::Bytes(done, total) => {
+                    if total > 0 && last.elapsed().as_secs() >= 30 {
+                        last = std::time::Instant::now();
+                        let _ = writeln!(o, "  ... {} / {}", lang::fmt_size(done), lang::fmt_size(total));
+                    }
+                }
+                Msg::Progress(..) | Msg::Status(_) | Msg::Done(_) => {}
+                other => rest.push(other),
+            }
         }
-    }
+        (h.join().unwrap_or(1), rest)
+    })
 }
 
 fn main() {
@@ -47,6 +65,7 @@ fn main() {
         // From Task Scheduler: no window at all, low priority, a notification when the copy is made.
         "--auto" => {
             sys::low_priority_process();
+            sys::set_process_limit(2);
             let (code, msgs) = headless(|o| update::run(false, true, o));
             for m in msgs {
                 if let Msg::Toast(title, text) = m {
@@ -55,18 +74,33 @@ fn main() {
             }
             code
         }
-        // Used by the installer and by "Save settings".
-        "--schedule" => {
-            let sc = s.map(|s| s.schedule).unwrap_or_default();
-            if sc.enabled {
-                sys::schedule_daily(&sc.time).map(|_| 0).unwrap_or(1)
-            } else {
-                sys::task_delete(sys::TASK_NAME);
-                0
+        // Used by the installer and by "Save settings". Without readable settings nothing is scheduled.
+        "--schedule" => match Settings::load_checked(&settings::settings_path()) {
+            Ok(Some(s)) => {
+                if s.schedule.enabled {
+                    match sys::schedule_daily(&s.schedule.time) {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            let _ = writeln!(std::io::stdout(), "{}", tr!("sched.err", e));
+                            1
+                        }
+                    }
+                } else {
+                    sys::unschedule();
+                    0
+                }
             }
-        }
+            Ok(None) => {
+                let _ = writeln!(std::io::stdout(), "{}", tr!("upd.notconfigured"));
+                2
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stdout(), "{}", tr!("upd.badsettings", e));
+                2
+            }
+        },
         "--unschedule" => {
-            sys::task_delete(sys::TASK_NAME);
+            sys::unschedule();
             0
         }
         // Marks the disk for copies: `ReinstallKit.exe --mark G:\Backups`. Only on the user's own command.
@@ -96,19 +130,16 @@ fn main() {
         }
         // Headless runs for tests and for those who prefer a command line.
         "--update" | "--update-dry" => {
-            let (code, msgs) = headless(|o| update::run(arg(0) == "--update-dry", false, o));
-            print(&msgs);
+            let (code, _) = headless(|o| update::run(arg(0) == "--update-dry", false, o));
             code
         }
         "--check" => {
-            let (code, msgs) = headless(check::run);
-            print(&msgs);
+            let (code, _) = headless(check::run);
             code
         }
         "--restore-dry" => {
             let steps = restore::STEPS.iter().take(8).map(|s| s.to_string()).collect();
-            let (code, msgs) = headless(|o| restore::run(arg(1), true, steps, o));
-            print(&msgs);
+            let (code, _) = headless(|o| restore::run(arg(1), true, steps, o));
             code
         }
         "--scan" => {
@@ -123,4 +154,26 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The headless runner hands back the exit code and the messages that are not plain lines (notifications).
+    #[test]
+    fn headless_returns_the_code_and_the_notifications() {
+        let (code, rest) = headless(|o| {
+            o.line("a line goes to the console");
+            o.bytes(1, 2);
+            o.progress(1, 1, "x");
+            o.status("y");
+            o.send(Msg::Toast("title".into(), "text".into()));
+            o.send(Msg::Done(7));
+            7
+        });
+        assert_eq!(code, 7);
+        assert_eq!(rest.len(), 1);
+        assert!(matches!(&rest[0], Msg::Toast(t, x) if t == "title" && x == "text"));
+    }
 }

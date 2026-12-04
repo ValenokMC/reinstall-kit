@@ -3,10 +3,11 @@
 //! to another drive, page file, built-in apps) are deliberately not touched.
 use crate::out::{Msg, Out};
 use crate::settings::{item_title, Item, Settings};
-use crate::sync::copy_dir;
+use crate::sync::{execute, plan_restore, Ctl, Plan};
 use crate::update::{append_log, journal, log_file};
 use crate::{sys, tr};
 use chrono::{DateTime, Local};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -60,7 +61,9 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
     let inv = kit.join("inventory");
     let log = log_file("restore", dry);
     let mut errors = 0u64;
-    let items = s.active_items();
+    // An item whose folder name inside the kit is unusable (empty, outside the kit...) is not restored.
+    let bad = s.validate();
+    let items: Vec<&Item> = s.items.iter().enumerate().filter(|(i, m)| m.enabled && !bad.iter().any(|(b, _)| b == i)).map(|(_, m)| m).collect();
     let total = items.len() + 7;
     let mut step = 0;
     let head = |t: String| {
@@ -69,11 +72,42 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
     };
     let skip = |t: String| out.line(format!("  {}", tr!("rst.skip", t)));
     let say = |t: String| out.line(format!("  {}", t));
+    for (_, msg) in &bad {
+        say(msg.clone());
+    }
 
     out.line(format!("{}{}", tr!("rst.kit", kit_s), if dry { format!("   {}", tr!("rst.dry")) } else { String::new() }));
     if let Ok(w) = fs::metadata(kit.join("_updated.txt")).and_then(|m| m.modified()) {
         out.line(tr!("rst.kit.date", DateTime::<Local>::from(w).format("%d.%m.%Y %H:%M")));
     }
+
+    // ---- Look at everything first, so the window knows how much there is to copy ----
+    // Reading from the kit disk: a stick or a share takes fewer side-by-side reads than an SSD.
+    let ctl = Ctl::new(Some(out.clone()), sys::threads_for(sys::media_of(&kit_s), s.copy_threads as usize, false));
+    out.status(tr!("rst.step.plan"));
+    let mut prepared: HashMap<String, (String, bool, Plan, Vec<String>)> = HashMap::new();
+    for m in &items {
+        let step_name = step_of(m);
+        let src = kit.join(&m.dest);
+        if !on(step_name) || !src.is_dir() {
+            continue;
+        }
+        let mut dst = sys::item_path(m);
+        let moved = !sys::drive_there(&dst);
+        if moved {
+            // The drive this folder lived on does not exist here: put it inside the user profile instead.
+            // The whole folder name of the item is kept, so two items never end up in one folder.
+            dst = format!(r"{}\Restored\{}", sys::user_profile(), m.dest);
+        }
+        let mut errs = vec![];
+        let plan = plan_restore(&src, Path::new(&dst), step_name == "folders", ctl.threads(), &mut errs);
+        ctl.plan(plan.bytes());
+        prepared.insert(m.dest.clone(), (dst, moved, plan, errs));
+        if ctl.stopped() {
+            break;
+        }
+    }
+    ctl.report(true);
 
     // ---- Folders, program settings, secrets ----
     for name in ["folders", "apps", "secrets"] {
@@ -91,21 +125,18 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
             let title = item_title(m);
             step += 1;
             out.progress(step, total, &title);
-            let src = kit.join(&m.dest);
-            if !src.is_dir() {
+            if ctl.stopped() {
+                break;
+            }
+            let Some((dst, moved, plan, mut errs)) = prepared.remove(&m.dest) else {
                 say(tr!("rst.item.absent", title));
                 continue;
-            }
-            let mut dst = sys::item_path(m);
-            if !sys::drive_there(&dst) {
-                // The drive this folder lived on does not exist here: put it inside the user profile instead.
-                let leaf = Path::new(&m.dest).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                dst = format!(r"{}\Restored\{}", std::env::var("USERPROFILE").unwrap_or_default(), leaf);
+            };
+            if moved {
                 say(tr!("rst.item.moved", title, dst));
             }
-            let mut errs = vec![];
-            // Personal and project folders: never overwrite a file that is newer on this computer.
-            let st = copy_dir(&src, Path::new(&dst), name == "folders", dry, &mut errs);
+            let st = execute(&plan, dry, &ctl, &mut errs);
+            ctl.report(true);
             append_log(&log, &errs);
             errors += st.errors;
             let mut msg = if dry { tr!("rst.item.would", title, dst, st.copied) } else { tr!("rst.item.done", title, dst, st.copied) };
@@ -113,7 +144,19 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
                 msg = format!("{}  {}", msg, tr!("rst.item.err", st.errors));
             }
             say(msg);
+            if st.stopped {
+                break;
+            }
         }
+        if ctl.stopped() {
+            break;
+        }
+    }
+    if ctl.stopped() {
+        out.line("");
+        out.line(tr!("rst.stopped"));
+        journal("restore: stopped on request");
+        return 4;
     }
 
     // ---- Programs ----
@@ -342,5 +385,50 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(group: &str) -> Item {
+        Item { group: group.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn items_are_restored_in_three_groups() {
+        assert_eq!(step_of(&item("secrets")), "secrets");
+        for g in ["personal", "projects", "custom"] {
+            assert_eq!(step_of(&item(g)), "folders", "{}", g);
+        }
+        for g in ["apps", "browsers", "", "anything else"] {
+            assert_eq!(step_of(&item(g)), "apps", "{}", g);
+        }
+    }
+
+    #[test]
+    fn text_files_are_read_in_either_encoding() {
+        let tmp = crate::testkit::Tmp::new("encoding");
+        let utf16: Vec<u8> = [0xffu8, 0xfe].into_iter().chain("Привет, мир".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+        crate::testkit::put_bytes(&tmp.join("u16.txt"), &utf16);
+        crate::testkit::put_bytes(&tmp.join("u8.txt"), "\u{feff}Привет, мир".as_bytes());
+        crate::testkit::put_bytes(&tmp.join("plain.txt"), b"plain");
+        crate::testkit::put_bytes(&tmp.join("empty.txt"), b"");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("u16.txt")), "Привет, мир");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("u8.txt")), "Привет, мир");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("plain.txt")), "plain");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("empty.txt")), "");
+        assert_eq!(read_utf16_or_utf8(&tmp.join("missing.txt")), "");
+    }
+
+    // A task exported on the old Windows carries the old user id; it is removed so the task gets the new user's.
+    #[test]
+    fn user_ids_are_removed_from_exported_tasks() {
+        assert_eq!(strip_user_id("<a><UserId>S-1-5-21-1</UserId><b/></a>"), "<a><b/></a>");
+        assert_eq!(strip_user_id("<UserId>x</UserId><UserId>y</UserId>z"), "z");
+        assert_eq!(strip_user_id("no ids here"), "no ids here");
+        assert_eq!(strip_user_id("</UserId>broken<UserId>"), "</UserId>broken<UserId>", "a reversed pair is left alone");
+        assert_eq!(strip_user_id("<UserId>open only"), "<UserId>open only");
     }
 }

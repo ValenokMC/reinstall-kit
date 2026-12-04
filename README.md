@@ -78,13 +78,14 @@ and you can edit it by hand:
 | Key | Meaning |
 | --- | --- |
 | `destinations` | One or two places for the copy. A `ReinstallKit` folder lives inside each. The place is found by the marker file `ReinstallKit\.reinstallkit-disk`, not by the drive letter - see below. |
-| `secretsOnlyEncrypted` | `true`: items marked `secret` go only to a BitLocker-protected drive. |
+| `secretsOnlyEncrypted` | `true`: items marked `secret` go only to a BitLocker-protected drive. On a drive that is not protected, secrets already saved there earlier are removed from the kit and from `_versions` (the only place where the program really deletes files, and only secret paths of the items inside the kit). |
 | `keepVersionsDays` | How many days previous versions of files are kept. |
+| `copyThreads` | How many files are copied side by side (small ones; default 4, `1` = one by one). The upper limit: on a stick, a hard disk or an unknown disk the program uses at most 2, on a network share 1, and the scheduled run at most 2 at low priority. See `docs/perf.md`. |
 | `schedule` | `enabled` and `time` of the daily update. |
 | `notify` | Show the notification after an automatic update. |
 | `excludeAlways` | Patterns skipped in personal, project and own folders (`node_modules`, `venv`…). |
 | `inventory` | Which lists to save: programs, extensions, packages, tasks, startup, wsl, wifi, drivers. |
-| `items` | What to save. `path` - where it is on the computer, `dest` - folder inside the kit, `exclude` - patterns to skip, `files` - save only these files, `secret` / `secretFiles` - what counts as a secret. |
+| `items` | What to save. `path` - where it is on the computer, `dest` - folder inside the kit, `exclude` - patterns to skip, `files` - save only these files (`exclude` applies to them too), `secret` / `secretFiles` - what counts as a secret. `dest` must be a relative folder name inside the kit: not empty, no `..`, no drive letter, not inside `_kit`, `_versions`, `inventory`, `wsl` or `drivers`, and not the same as or inside another item's `dest`. An item with a bad `dest` is skipped with a message, and Check reports it. Slashes `/` in `dest` and backslashes in `files` are fixed automatically. |
 
 **Which disk gets the copy.** Windows gives drive letters in the order disks are plugged in, so after you
 connect another disk the letter written in `settings.json` may belong to somebody else's disk. Reinstall Kit
@@ -129,8 +130,10 @@ Until you have tried a restore yourself, keep another backup of the things you c
 - The window is drawn with [egui](https://github.com/emilk/egui) and uses the Windows 11 frosted-glass backdrop
   (on Windows 10 it falls back to a plain dark background).
 - Copying is the program's own small engine ([src/sync.rs](src/sync.rs)): it compares size and modification
-  time, copies through a temporary name so an interrupted copy never leaves a half-written file,
-  and moves replaced or deleted files to `_versions` instead of deleting them.
+  time, copies through a temporary name (`*.rk-part`) and moves the old version to `_versions` only after the new file is whole,
+  so an error or a stop never leaves a file missing from the kit; leftovers of a killed copy are cleaned at the next update.
+  Small files are copied by several threads, big ones with Windows' `CopyFile2` (with progress and cancel).
+  Replaced or deleted files are moved to `_versions` instead of being deleted (several changes in one day keep every version).
 - For some jobs it calls tools that Windows or you already have: `winget`, `code`, `pip`, `npm`, `git`, `wsl`,
   `netsh`, `pnputil`, `reg`. Nothing is downloaded.
 - Texts are in [assets/lang](assets/lang); the catalog of programs is in [assets/catalog.json](assets/catalog.json).
@@ -147,6 +150,10 @@ Until you have tried a restore yourself, keep another backup of the things you c
 
 The program also has a few command-line switches (it never opens a console; redirect the output to see it):
 `--update`, `--update-dry`, `--check`, `--restore-dry <kit folder>`, `--scan`, and `--auto`, which Task Scheduler uses.
+
+Exit codes of `--update`, `--check` and restore: `0` all done; `1` errors, or a place or item was skipped (`--check`: remarks, or no place connected); `2` not set up, `settings.json` unreadable (the message says where), no place available, or another update of this installation is running; `3` (`--auto` only) skipped; `4` stopped on request.
+
+The daily task is named `Reinstall Kit [xxxxxxxx]`, the suffix identifies the folder of the program, so a second copy of the program (a test copy, an unpacked archive) never takes over or removes the task of the real one; the same goes for the lock that allows one update at a time. An old task named `Reinstall Kit` is renamed to the new name only if it starts this very exe; a task that starts another exe is left alone. `--schedule` does nothing without a readable `settings.json`.
 
 ### Build
 

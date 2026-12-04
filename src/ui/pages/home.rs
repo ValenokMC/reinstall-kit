@@ -1,0 +1,420 @@
+//! Home: one verdict for all places (the worst one wins), the four tiles and "What is saved".
+use super::super::theme::{font, semi, Tone};
+use super::super::widgets::{self, Kind, Lead, Row, Tile};
+use super::super::{place_name, plural, when, App, JobKind, Modal, Page};
+use crate::disk::Place;
+use crate::settings::{item_title, settings_path, GROUPS, INV_IDS};
+use crate::{lang, tr};
+use eframe::egui;
+use std::time::{Duration, SystemTime};
+
+const STALE: Duration = Duration::from_secs(2 * 24 * 3600);
+
+pub struct Verdict {
+    pub tone: Tone,
+    /// None = a spinner (still checking).
+    pub icon: Option<char>,
+    pub title: String,
+    pub sub: String,
+    /// A place without the marker: the main button becomes "Mark the disk…".
+    pub fix: Option<String>,
+}
+
+/// One line per place under the verdict.
+struct PlaceLine {
+    tone: Tone,
+    name: String,
+    text: String,
+}
+
+impl App {
+    fn place_lines(&self) -> Vec<PlaceLine> {
+        let Some(p) = &self.places else { return vec![] };
+        p.list
+            .iter()
+            .map(|i| {
+                let name = match &i.place {
+                    Place::Ready(path) => place_name(path, i.drive.as_ref()),
+                    _ => place_name(&i.configured, i.drive.as_ref()),
+                };
+                let (tone, text) = match &i.place {
+                    Place::Ready(_) => match i.updated {
+                        None => (Tone::Neutral, tr!("ui.place.empty")),
+                        Some(t) => {
+                            let old = SystemTime::now().duration_since(t).unwrap_or_default() > STALE;
+                            let mut s = tr!("ui.place.updated", when(t));
+                            if let Some(d) = &i.drive {
+                                s = format!("{}  ·  {}", s, tr!("wiz.free", crate::lang::fmt_size(d.free)));
+                            }
+                            (if old { Tone::Warn } else { Tone::Ok }, s)
+                        }
+                    },
+                    Place::Offline => (Tone::Warn, tr!("ui.place.offline")),
+                    Place::Unmarked(_) => (Tone::Err, tr!("ui.place.nomark")),
+                    Place::Many(found) => (Tone::Err, tr!("ui.place.many", found.join(", "))),
+                };
+                PlaceLine { tone, name, text }
+            })
+            .collect()
+    }
+
+    /// The state of the kit as one verdict: the worst of all places.
+    pub fn verdict(&self) -> Verdict {
+        let v = |tone, icon: Option<char>, title: String, sub: String| Verdict { tone, icon, title, sub, fix: None };
+        if let Some(e) = &self.settings_err {
+            return v(Tone::Err, Some(widgets::I_ERR), tr!("ui.bad.t"), tr!("ui.bad.s", settings_path().display(), e));
+        }
+        let Some(s) = &self.settings else {
+            return v(Tone::Acc, Some(widgets::I_INFO), tr!("st.none.t"), tr!("st.none.s"));
+        };
+        let Some(p) = &self.places else {
+            return v(Tone::Neutral, None, tr!("ui.v.checking"), tr!("ui.v.checking.s"));
+        };
+        if p.list.is_empty() {
+            return v(Tone::Acc, Some(widgets::I_INFO), tr!("st.none.t"), tr!("ui.v.nodest"));
+        }
+        let next = if s.schedule.enabled { tr!("ui.v.next", s.schedule.time) } else { tr!("ui.v.manual") };
+        let name = |i: &super::super::PlaceInfo| match &i.place {
+            Place::Ready(path) => place_name(path, i.drive.as_ref()),
+            _ => place_name(&i.configured, i.drive.as_ref()),
+        };
+        // Worst first: no marker / several markers, then not connected, then old, then never made.
+        if let Some(i) = p.list.iter().find(|i| matches!(i.place, Place::Unmarked(_))) {
+            let mut out = v(Tone::Err, Some(widgets::I_ERR), tr!("ui.v.nomark.t"), tr!("ui.v.nomark.s", name(i)));
+            out.fix = Some(i.configured.clone());
+            return out;
+        }
+        if let Some(i) = p.list.iter().find(|i| matches!(i.place, Place::Many(_))) {
+            let found = if let Place::Many(f) = &i.place { f.join(", ") } else { String::new() };
+            return v(Tone::Err, Some(widgets::I_ERR), tr!("ui.v.nomark.t"), tr!("ui.v.many.s", name(i), found));
+        }
+        let ready: Vec<_> = p.list.iter().filter(|i| matches!(i.place, Place::Ready(_))).collect();
+        if ready.is_empty() {
+            return v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.offline.all.t"), tr!("ui.v.offline.all.s"));
+        }
+        if let Some(i) = p.list.iter().find(|i| i.place == Place::Offline) {
+            return v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.attention"), tr!("ui.v.offline.s", name(i)));
+        }
+        let now = SystemTime::now();
+        if let Some(i) = ready.iter().find(|i| i.updated.map(|t| now.duration_since(t).unwrap_or_default() > STALE).unwrap_or(false)) {
+            return v(Tone::Warn, Some(widgets::I_WARN), tr!("st.stale.t"), tr!("ui.v.stale.s", name(i), when(i.updated.unwrap_or(now))));
+        }
+        if ready.iter().any(|i| i.updated.is_none()) {
+            return v(Tone::Acc, Some(widgets::I_INFO), tr!("ui.v.new.t"), tr!("ui.v.new.s"));
+        }
+        let last = ready.iter().filter_map(|i| i.updated).min().unwrap_or(now);
+        v(Tone::Ok, Some(widgets::I_CHECK), tr!("ui.v.ok.t"), format!("{} {}", tr!("ui.v.ok.s", when(last)), next))
+    }
+
+    pub(in super::super) fn home(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let running = self.job.as_ref().map(|j| j.kind.on_home()).unwrap_or(false);
+        let finished = self.done.as_ref().map(|d| d.kind.on_home()).unwrap_or(false);
+        widgets::glass(ui, &th, 16.0, 24.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 16.0;
+            if running {
+                self.hero_running(ui);
+            } else if finished {
+                self.hero_result(ui);
+            } else {
+                self.hero_status(ui);
+            }
+        });
+        if self.settings.is_some() {
+            self.tiles(ui);
+            self.saved_panel(ui);
+        }
+    }
+
+    fn hero_head(&self, ui: &mut egui::Ui, tone: Tone, icon: Option<char>, title: &str, sub: &str) {
+        let th = self.th;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            widgets::badge(ui, &th, tone, icon);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add(egui::Label::new(egui::RichText::new(title).font(semi(28.0)).color(th.t)).wrap());
+                if !sub.is_empty() {
+                    widgets::para(ui, sub, th.t2);
+                }
+            });
+        });
+    }
+
+    fn hero_status(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let v = self.verdict();
+        self.hero_head(ui, v.tone, v.icon, &v.title, &v.sub);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if let Some(place) = v.fix.clone() {
+                if widgets::button(ui, &th, Kind::Primary, None, &tr!("ui.mark.btn"), true).clicked() {
+                    let info = self.drive_info(&place);
+                    self.open_modal(Modal::Mark { place, info, found: vec![] });
+                }
+            } else if self.settings.is_none() && self.settings_err.is_none() {
+                if widgets::button(ui, &th, Kind::Primary, None, &tr!("main.setup.h"), true).clicked() {
+                    self.wizard = Some(1);
+                    self.ensure_draft();
+                }
+            } else if self.settings_err.is_some() {
+                if widgets::button(ui, &th, Kind::Secondary, Some(widgets::I_FOLDER), &tr!("ui.openfolder"), true).clicked() {
+                    super::open_folder(&crate::settings::app_dir());
+                }
+            } else if widgets::button(ui, &th, Kind::Primary, Some(widgets::I_SYNC), &tr!("ui.update"), self.job.is_none()).clicked() {
+                self.start_update();
+            }
+            if self.settings.is_some() && widgets::button(ui, &th, Kind::Secondary, Some(widgets::I_CHECK), &tr!("main.check.h"), self.job.is_none()).clicked() {
+                self.start_check();
+            }
+        });
+        let lines = self.place_lines();
+        if !lines.is_empty() {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for l in lines {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        widgets::status_dot(ui, &th, l.tone);
+                        widgets::text(ui, &l.name, semi(14.0), th.t);
+                        ui.add(egui::Label::new(egui::RichText::new(l.text).font(font(14.0)).color(th.t2)).wrap());
+                    });
+                }
+            });
+        }
+    }
+
+    fn hero_running(&mut self, ui: &mut egui::Ui) {
+        let Some(job) = &self.job else { return };
+        let (title, sub) = match (job.kind, job.stopping) {
+            (_, true) => (tr!("ui.run.stopping"), tr!("ui.run.stopping.s")),
+            (JobKind::Check, _) => (tr!("ui.run.check"), tr!("ui.run.check.s")),
+            _ => (tr!("ui.run.update"), tr!("ui.run.update.s")),
+        };
+        self.hero_head(ui, Tone::Acc, None, &title, &sub);
+        self.run_block(ui);
+        self.details(ui);
+    }
+
+    fn hero_result(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let Some(d) = &self.done else { return };
+        let (kind, code) = (d.kind, d.code);
+        let sums = self.summary_lines();
+        if kind == JobKind::Check && code != 2 {
+            self.check_result(ui);
+            return;
+        }
+        let first_line = self.log.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or_default().to_string();
+        let (tone, icon, title, sub) = match code {
+            0 => (Tone::Ok, widgets::I_CHECK, tr!("ui.res.ok"), if sums.is_empty() { tr!("ui.res.ok.s") } else { sums.join("\n") }),
+            4 => (Tone::Neutral, widgets::I_STOP, tr!("ui.res.stopped"), tr!("ui.res.stopped.s")),
+            1 => (Tone::Warn, widgets::I_WARN, tr!("ui.res.warn"), sums.join("\n")),
+            _ => (Tone::Warn, widgets::I_WARN, tr!("ui.res.notrun"), first_line),
+        };
+        self.hero_head(ui, tone, Some(icon), &title, &sub);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::button(ui, &th, Kind::Primary, None, &tr!("ui.done"), true).clicked() {
+                self.done = None;
+            }
+            if code == 4 || code == 1 {
+                let again = if code == 4 { tr!("ui.res.continue") } else { tr!("ui.res.again") };
+                if widgets::button(ui, &th, Kind::Secondary, Some(widgets::I_SYNC), &again, self.job.is_none()).clicked() {
+                    self.start_update();
+                }
+            }
+            self.copy_button(ui);
+        });
+        if self.done.is_some() {
+            self.details(ui);
+        }
+    }
+
+    /// The result of "Check" as a checklist grouped by its headings.
+    fn check_result(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let mut groups: Vec<(String, Vec<(Tone, String)>)> = vec![];
+        let total = tr!("upd.total");
+        for l in self.log.lines() {
+            if l.trim().is_empty() || l.trim().starts_with(total.as_str()) {
+                continue;
+            }
+            match super::check_line(l) {
+                Some(item) => {
+                    if groups.is_empty() {
+                        groups.push((String::new(), vec![]));
+                    }
+                    if let Some(g) = groups.last_mut() {
+                        g.1.push(item);
+                    }
+                }
+                None if super::is_heading(l) => groups.push((super::super::cap(&l.trim().to_lowercase()), vec![])),
+                None => {
+                    if groups.is_empty() {
+                        groups.push((String::new(), vec![]));
+                    }
+                    if let Some(g) = groups.last_mut() {
+                        g.1.push((Tone::Neutral, l.trim().to_string()));
+                    }
+                }
+            }
+        }
+        let bad = groups.iter().flat_map(|g| g.1.iter()).filter(|i| i.0 == Tone::Warn).count();
+        let (tone, icon, title) = if bad == 0 { (Tone::Ok, widgets::I_CHECK, tr!("ui.chk.ok")) } else { (Tone::Warn, widgets::I_WARN, tr!("ui.chk.bad", plural(bad, "ui.pl.remark"))) };
+        self.hero_head(ui, tone, Some(icon), &title, &tr!("ui.chk.s"));
+        let (cols, w) = widgets::columns(ui.available_width(), 260.0, 24.0, groups.len().max(1));
+        for chunk in groups.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 24.0;
+                for (h, items) in chunk {
+                    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(w);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if !h.is_empty() {
+                            widgets::text(ui, h, semi(16.0), th.t);
+                        }
+                        for (t, s) in items {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                widgets::status_dot(ui, &th, *t);
+                                widgets::para(ui, s, if *t == Tone::Neutral { th.t2 } else { th.t });
+                            });
+                        }
+                    });
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::button(ui, &th, Kind::Primary, None, &tr!("ui.done"), true).clicked() {
+                self.done = None;
+            }
+            self.copy_button(ui);
+        });
+    }
+
+    fn tiles(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let Some(s) = &self.settings else { return };
+        let n = s.active_items().len() + INV_IDS.iter().filter(|i| s.inventory.get(i)).count();
+        let size: u64 = self
+            .last_scan
+            .as_ref()
+            .map(|sc| sc.items.iter().filter(|f| s.items.iter().any(|i| i.enabled && i.id.eq_ignore_ascii_case(&f.item.id))).map(|f| f.bytes).sum())
+            .unwrap_or(0);
+        let what_sub = if size > 0 { format!("≈ {}", lang::fmt_size(size)) } else { tr!("ui.tile.what.s") };
+        let first = self.places.as_ref().and_then(|p| p.list.first());
+        let (where_v, where_s, where_t) = match first {
+            None => (s.dests().first().cloned().unwrap_or_default(), String::new(), Tone::Neutral),
+            Some(i) => {
+                let path = if let Place::Ready(p) = &i.place { p.clone() } else { i.configured.clone() };
+                let more = self.places.as_ref().map(|p| p.list.len()).unwrap_or(1);
+                let (sub, tone) = match (&i.place, &i.drive) {
+                    (Place::Offline, _) => (tr!("ui.place.offline"), Tone::Warn),
+                    (Place::Unmarked(_), _) => (tr!("ui.place.nomark"), Tone::Err),
+                    (_, Some(d)) => (tr!("wiz.free", lang::fmt_size(d.free)), Tone::Neutral),
+                    _ => (String::new(), Tone::Neutral),
+                };
+                let sub = if more > 1 { format!("{}  ·  {}", tr!("ui.tile.where.more", more - 1), sub) } else { sub };
+                (place_name(&path, i.drive.as_ref()), sub, tone)
+            }
+        };
+        let (when_v, when_s) = if s.schedule.enabled { (tr!("ui.tile.daily"), tr!("ui.tile.at", s.schedule.time)) } else { (tr!("ui.tile.manual"), tr!("ui.tile.manual.s")) };
+        let days = plural(s.keep_versions_days as usize, "ui.pl.day");
+        let what_v = plural(n, "ui.pl.item");
+        let cap_what = tr!("ui.tile.what");
+        let cap_where = tr!("ui.tile.where");
+        let cap_when = tr!("ui.tile.when");
+        let cap_ver = tr!("ui.tile.versions");
+        let ver_s = tr!("ui.tile.versions.s");
+        let tiles = [
+            (Page::What, Tile { icon: widgets::I_LIST, caption: &cap_what, value: &what_v, sub: &what_sub, sub_tone: Tone::Neutral }),
+            (Page::Where, Tile { icon: widgets::I_DISK, caption: &cap_where, value: &where_v, sub: &where_s, sub_tone: where_t }),
+            (Page::When, Tile { icon: widgets::I_CLOCK, caption: &cap_when, value: &when_v, sub: &when_s, sub_tone: Tone::Neutral }),
+            (Page::Settings, Tile { icon: widgets::I_HISTORY, caption: &cap_ver, value: &days, sub: &ver_s, sub_tone: Tone::Neutral }),
+        ];
+        let (cols, w) = widgets::columns(ui.available_width(), 200.0, 12.0, 4);
+        let mut go = None;
+        for chunk in tiles.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for (p, t) in chunk {
+                    if widgets::tile(ui, &th, t, w).clicked() {
+                        go = Some(*p);
+                    }
+                }
+            });
+        }
+        if let Some(p) = go {
+            self.go(p);
+        }
+    }
+
+    fn saved_panel(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let Some(s) = self.settings.clone() else { return };
+        let mut go = false;
+        widgets::glass(ui, &th, 16.0, 20.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                widgets::text(ui, &tr!("pane.about"), semi(16.0), th.t);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button(ui, &th, Kind::Link, None, &tr!("ui.change"), true).clicked() {
+                        go = true;
+                    }
+                });
+            });
+            let mut groups: Vec<(String, Vec<(String, String)>)> = vec![];
+            for g in GROUPS.iter().chain(["system"].iter()) {
+                let items: Vec<(String, String)> = if *g == "system" {
+                    INV_IDS.iter().filter(|i| s.inventory.get(i)).map(|i| (super::super::cap(&tr!(&format!("inv.{}", i))), tr!(&format!("inv.desc.{}", i)))).collect()
+                } else {
+                    s.items.iter().filter(|i| i.enabled && i.group == *g).map(|i| (item_title(i), crate::sys::item_path(i))).collect()
+                };
+                if !items.is_empty() {
+                    groups.push((g.to_string(), items));
+                }
+            }
+            for (k, (g, items)) in groups.iter().enumerate() {
+                let open = self.home_open.contains(g);
+                let names: Vec<&str> = items.iter().take(3).map(|i| i.0.as_str()).collect();
+                let mut sub = names.join(", ");
+                if items.len() > 3 {
+                    sub = tr!("ui.andmore", sub, items.len() - 3);
+                }
+                let title = tr!(&format!("grp.{}", g));
+                let mut r = Row::new(&title, &sub);
+                r.lead = Lead::Icon(widgets::group_icon(g));
+                r.right = items.len().to_string();
+                r.clickable = true;
+                r.semi = true;
+                r.sep = k > 0;
+                r.chevron = Some(open);
+                if (g == "secrets" || g == "browsers") && s.secrets_only_encrypted {
+                    r.chips.push(widgets::chip_i(widgets::I_LOCK, tr!("ui.chip.enconly"), Tone::Neutral));
+                }
+                if widgets::row(ui, &th, r).clicked() {
+                    if open {
+                        self.home_open.remove(g);
+                    } else {
+                        self.home_open.insert(g.clone());
+                    }
+                }
+                if open {
+                    ui.indent(g, |ui| {
+                        for (t, p) in items {
+                            let mut r = Row::new(t, p);
+                            r.lead = Lead::None;
+                            widgets::row(ui, &th, r);
+                        }
+                    });
+                }
+            }
+        });
+        if go {
+            self.go(Page::What);
+        }
+    }
+}

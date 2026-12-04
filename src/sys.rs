@@ -483,3 +483,34 @@ pub fn apply_glass(hwnd: isize) -> bool {
         DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &acrylic as *const i32 as *const c_void, 4).is_ok()
     }
 }
+
+// ---- Window theme -----------------------------------------------------------------
+fn personalize(value: &str) -> Option<u32> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .ok()?;
+    key.get_value(value).ok()
+}
+/// Settings > Personalization > Colors: whether apps use the light mode (None when Windows does not say).
+pub fn apps_use_light_theme() -> Option<bool> {
+    personalize("AppsUseLightTheme").map(|v| v != 0)
+}
+/// Settings > Personalization > Colors > Transparency effects (on unless switched off).
+pub fn transparency_on() -> bool {
+    personalize("EnableTransparency").map(|v| v != 0).unwrap_or(true)
+}
+/// Paints the title bar dark or light and puts the Windows 11 Acrylic backdrop under the whole window when
+/// `glass` is asked for. Returns whether the backdrop is on (false on Windows 10, or when `glass` is false).
+pub fn set_window_theme(hwnd: isize, dark: bool, glass: bool) -> bool {
+    unsafe {
+        let h = HWND(hwnd as *mut c_void);
+        let d: i32 = dark as i32;
+        let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &d as *const i32 as *const c_void, 4);
+        let kind: i32 = if glass { 3 } else { 1 };
+        let on = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &kind as *const i32 as *const c_void, 4).is_ok() && glass;
+        let edge = if on { -1 } else { 0 };
+        let m = MARGINS { cxLeftWidth: edge, cxRightWidth: edge, cyTopHeight: edge, cyBottomHeight: edge };
+        let _ = DwmExtendFrameIntoClientArea(h, &m);
+        on
+    }
+}

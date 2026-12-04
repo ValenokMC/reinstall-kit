@@ -51,7 +51,9 @@ macro_rules! tr {
 
 pub fn fmt_size(b: u64) -> String {
     let b = b as f64;
-    if b >= 1073741824.0 {
+    if b >= 1099511627776.0 {
+        format!("{:.1} {}", b / 1099511627776.0, t("u.tb")).replace('.', &t("u.dec"))
+    } else if b >= 1073741824.0 {
         format!("{:.1} {}", b / 1073741824.0, t("u.gb")).replace('.', &t("u.dec"))
     } else if b >= 1048576.0 {
         format!("{:.0} {}", b / 1048576.0, t("u.mb"))
@@ -59,5 +61,16 @@ pub fn fmt_size(b: u64) -> String {
         format!("1 {}", t("u.kb"))
     } else {
         format!("{:.0} {}", b / 1024.0, t("u.kb"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sizes_reach_terabytes() {
+        super::init("ru");
+        assert_eq!(super::fmt_size(6327 * 1024 * 1024 * 1024), "6,2 ТБ");
+        assert_eq!(super::fmt_size(55_600 * 1024 * 1024), "54,3 ГБ");
+        assert_eq!(super::fmt_size(500), "1 КБ");
     }
 }

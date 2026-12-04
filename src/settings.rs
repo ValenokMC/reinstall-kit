@@ -105,6 +105,9 @@ pub struct Settings {
     pub help: String,
     pub version: u32,
     pub language: String,
+    /// "auto" (as in Windows), "light" or "dark".
+    #[serde(default)]
+    pub theme: String,
     pub destinations: Vec<Dest>,
     pub secrets_only_encrypted: bool,
     pub keep_versions_days: u32,
@@ -123,6 +126,7 @@ impl Default for Settings {
                 .into(),
             version: 1,
             language: "auto".into(),
+            theme: "auto".into(),
             destinations: vec![],
             secrets_only_encrypted: true,
             keep_versions_days: 30,

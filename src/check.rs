@@ -89,6 +89,9 @@ fn run_inner(out: &Out) -> i32 {
         } else {
             bad!(tr!("chk.dest.old", d, age as i64));
         }
+        if let Some((at, log)) = crate::update::last_errors(&kit) {
+            bad!(tr!("chk.dest.errors", d, at, log));
+        }
         let mut missing = vec![];
         for m in &items {
             if m.secret && only_enc && !enc {
@@ -142,7 +145,13 @@ fn run_inner(out: &Out) -> i32 {
             }
         }
         if let Ok(rd) = std::fs::read_dir(kit.join("_versions")) {
-            note(tr!("chk.versions", rd.flatten().count()));
+            let names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            let (days, other): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| crate::update::is_day_folder(n));
+            note(tr!("chk.versions", days.len()));
+            if !other.is_empty() {
+                let list: Vec<&str> = other.iter().map(|s| s.as_str()).collect();
+                note(tr!("chk.versions.other", list.join(", ")));
+            }
         }
     }
     if connected == 0 {

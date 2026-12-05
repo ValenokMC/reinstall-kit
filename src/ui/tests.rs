@@ -63,7 +63,7 @@ fn drive(root: &str, label: &str) -> sys::Drive {
 fn place(configured: &str, place: Place, hours_ago: Option<u64>) -> PlaceInfo {
     let updated = hours_ago.map(|h| SystemTime::now() - Duration::from_secs(h * 3600));
     let root = configured.get(..3).unwrap_or("H:\\").to_string();
-    PlaceInfo { configured: configured.into(), place, updated, drive: Some(drive(&root, "Backup")) }
+    PlaceInfo { configured: configured.into(), place, updated, drive: Some(drive(&root, "Backup")), errors: None }
 }
 
 fn places(list: Vec<PlaceInfo>) -> Places {
@@ -75,6 +75,7 @@ fn places(list: Vec<PlaceInfo>) -> Places {
         list,
         drives: vec![sys::Drive { system: true, enc: true, removable: false, ..drive(r"C:\", "System") }, drive(r"H:\", "Backup"), drive(r"I:\", "Flash")],
         marked: vec![r"H:\".into()],
+        task: None,
     }
 }
 
@@ -308,6 +309,21 @@ fn screens() -> Vec<Screen> {
         Screen { name: "home: one offline", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(1)), place(r"I:\", Place::Offline, None)]), keys: |_| vec![tr!("ui.v.attention"), tr!("ui.update")] },
         Screen { name: "home: stale", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(24 * 5))]), keys: |_| vec![tr!("st.stale.t"), tr!("ui.update")] },
         Screen { name: "home: new", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), None)]), keys: |_| vec![tr!("ui.v.new.t"), tr!("ui.update")] },
+        Screen { name: "home: last copy had errors", make: |c| {
+            let mut p = place(r"H:\", Place::Ready(r"H:\".into()), Some(2));
+            p.errors = Some("2026-12-05 13:00".into());
+            home_with(c, vec![p])
+        }, keys: |_| vec![tr!("ui.v.attention"), tr!("ui.update")] },
+        Screen { name: "home: no task in Task Scheduler", make: |c| {
+            let mut a = home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
+            a.places.as_mut().unwrap().task = Some(false);
+            a
+        }, keys: |a| {
+            // the warning is one painted line: "updated ... But there is no daily task ..."
+            let sub = a.verdict().sub;
+            assert!(sub.ends_with(&tr!("ui.v.notask")), "{sub}");
+            vec![tr!("ui.v.attention"), sub]
+        } },
         Screen { name: "home: ok", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2)), place(r"I:\", Place::Ready(r"I:\".into()), Some(3))]), keys: home_keys },
         Screen { name: "update running (steps)", make: |c| running(c, false), keys: |_| vec![tr!("ui.run.stop")] },
         Screen { name: "update running (bytes)", make: |c| running(c, true), keys: |_| vec![tr!("ui.run.stop")] },

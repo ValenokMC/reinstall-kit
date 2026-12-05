@@ -19,11 +19,25 @@ pub struct Out {
     tx: Sender<Msg>,
     ctx: Option<eframe::egui::Context>,
     stop: Arc<AtomicBool>,
+    /// Tests only: press Stop in the job's own thread as soon as the first bytes are copied
+    /// (a watcher on the other end of the channel may see that message only after the job is over).
+    #[cfg(test)]
+    stop_at_bytes: Arc<AtomicBool>,
 }
 
 impl Out {
     pub fn new(tx: Sender<Msg>, ctx: Option<eframe::egui::Context>) -> Self {
-        Out { tx, ctx, stop: Arc::new(AtomicBool::new(false)) }
+        Out {
+            tx,
+            ctx,
+            stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            stop_at_bytes: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    #[cfg(test)]
+    pub fn stop_at_first_bytes(&self) {
+        self.stop_at_bytes.store(true, Ordering::SeqCst);
     }
     pub fn send(&self, m: Msg) {
         let _ = self.tx.send(m);
@@ -38,6 +52,10 @@ impl Out {
         self.send(Msg::Progress(i, n, label.to_string()));
     }
     pub fn bytes(&self, done: u64, total: u64) {
+        #[cfg(test)]
+        if done > 0 && self.stop_at_bytes.load(Ordering::SeqCst) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
         self.send(Msg::Bytes(done, total));
     }
     pub fn status(&self, s: impl Into<String>) {

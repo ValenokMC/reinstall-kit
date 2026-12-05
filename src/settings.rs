@@ -163,7 +163,7 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {}", path.display(), e)),
         };
-        let mut s: Settings = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {}", path.display(), e))?;
+        let mut s: Settings = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {}", path.display(), parse_error(&e)))?;
         s.normalize();
         Ok(Some(s))
     }
@@ -309,10 +309,34 @@ pub fn catalog() -> Vec<CatalogApp> {
     apps
 }
 
+/// Where settings.json is broken, in the user's language (the parser itself speaks English only).
+fn parse_error(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    match e.classify() {
+        Category::Eof => crate::tr!("set.err.eof", e.line()),
+        Category::Syntax => crate::tr!("set.err.syntax", e.line(), e.column()),
+        Category::Data => crate::tr!("set.err.data", e.line(), e.column()),
+        Category::Io => e.to_string(),
+    }
+}
+
+/// The catalog names some things in English ("SSH keys (.ssh)"); the texts have them in each language.
+pub fn catalog_title(id: &str, name: &str) -> String {
+    let key = format!("cat.{}", id);
+    if crate::lang::has(&key) {
+        crate::lang::t(&key)
+    } else {
+        name.to_string()
+    }
+}
+
 pub fn item_title(m: &Item) -> String {
     let key = format!("item.{}", m.id);
     if m.group == "personal" && crate::lang::has(&key) {
         return crate::lang::t(&key);
+    }
+    if !["personal", "projects", "custom"].contains(&m.group.as_str()) && crate::lang::has(&format!("cat.{}", m.id)) {
+        return catalog_title(&m.id, &m.title);
     }
     if m.title.is_empty() {
         m.id.clone()
@@ -387,8 +411,13 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert!(matches!(Settings::load_checked(&p), Ok(None)));
         std::fs::write(&p, "{\n  \"language\": \"en\",\n  \"items\": [ oops ]\n}").unwrap();
+        crate::lang::init("en");
         let err = Settings::load_checked(&p).err().expect("a broken file is an error");
-        assert!(err.contains("line 3"), "{}", err); // the place of the mistake is named
+        assert!(err.contains("line 3"), "{}", err); // the place of the mistake is named, in the user's language
+        assert!(!err.contains("expected"), "{}", err);
+        crate::lang::init("ru");
+        let err = Settings::load_checked(&p).err().unwrap();
+        assert!(err.contains("строке 3"), "{}", err);
         assert!(err.contains("settings.json"));
         assert!(Settings::load(&p).is_none());
         std::fs::write(&p, "\u{feff}{\"language\":\"ru\",\"copyThreads\":2,\"items\":[{\"dest\":\"files/x\"}]}").unwrap();
@@ -477,6 +506,18 @@ mod tests {
         assert_eq!((back.items[0].dest.as_str(), back.items[0].path.as_str(), back.items[0].secret), (r"files\Документы", "%USERPROFILE%\\Documents", true));
         assert_eq!(back.items[0].secret_files, vec!["*.pem"]);
         assert_eq!(back.active_items().len(), 1);
+    }
+
+    #[test]
+    fn catalog_names_follow_the_language() {
+        crate::lang::init("ru");
+        let ssh = Item { id: "ssh".into(), group: "secrets".into(), title: "SSH keys (.ssh)".into(), ..Default::default() };
+        assert_eq!(item_title(&ssh), "Ключи SSH (.ssh)");
+        assert_eq!(catalog_title("vscode", "VS Code"), "VS Code", "a program's own name stays");
+        let mine = Item { id: "ssh".into(), group: "custom".into(), title: "my ssh".into(), ..Default::default() };
+        assert_eq!(item_title(&mine), "my ssh", "the user's own folder keeps its name");
+        crate::lang::init("en");
+        assert_eq!(item_title(&ssh), "SSH keys (.ssh)");
     }
 
     #[test]

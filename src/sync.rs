@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
 const REPARSE: u32 = 0x400;
+/// A cloud file (OneDrive "Files On-Demand" and the like) whose data is not on this computer:
+/// reading it would download it, so it is not copied and its copy in the kit is kept.
+const NOT_LOCAL: u32 = 0x0040_0000 /* RECALL_ON_DATA_ACCESS */ | 0x0004_0000 /* RECALL_ON_OPEN */ | 0x1000 /* OFFLINE */;
 /// Temporary name of a file that is being copied.
 pub const PART: &str = ".rk-part";
 /// Files up to this size are copied by a pool of threads; bigger ones one at a time, with progress and cancel.
@@ -140,6 +143,10 @@ pub struct Stats {
     pub stopped: bool,
     /// Files gone from the source that were NOT moved out of the kit, because too many went at once.
     pub held: u64,
+    /// Links and junctions in the source: not followed, their contents are not in the kit.
+    pub links: u64,
+    /// Cloud files that are not on this computer (only in OneDrive and the like): not copied, the kit keeps its copy.
+    pub cloud: u64,
 }
 
 /// Progress, cancellation and tuning of one running job (shared by all its threads).
@@ -264,12 +271,33 @@ impl Ctl {
 fn is_reparse(md: &fs::Metadata) -> bool {
     md.file_attributes() & REPARSE != 0
 }
+/// A symbolic link or a junction (a "name surrogate"): it points somewhere else and is never followed.
+/// Other reparse points are ordinary files and folders with something extra: OneDrive keeps its folders
+/// and files that way, and they must be copied like any other.
+fn is_link(md: &fs::Metadata) -> bool {
+    md.file_type().is_symlink()
+}
+fn is_cloud_only(md: &fs::Metadata) -> bool {
+    !md.is_dir() && md.file_attributes() & NOT_LOCAL != 0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Skip {
+    /// An ordinary file.
+    #[default]
+    No,
+    /// A link or a junction (file or folder).
+    Link,
+    /// A cloud file whose data is not on this computer.
+    Cloud,
+}
 
 pub struct Entry {
     pub rel: String,
     pub path: PathBuf,
     pub len: u64,
     pub time: SystemTime,
+    pub skip: Skip,
 }
 
 /// Reads one folder: its files go to `out`, its subfolders (still to be read) to `subs`.
@@ -297,17 +325,23 @@ fn scan_dir(dir: &Path, rel: &str, filter: &Filter, out: &mut Vec<Entry>, subs: 
                 continue;
             }
         };
-        if is_reparse(&md) {
-            continue;
-        }
         let name = ent.file_name().to_string_lossy().into_owned();
         let r = if rel.is_empty() { name } else { format!("{}/{}", rel, name) };
+        let time = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if is_reparse(&md) && is_link(&md) {
+            // Reported, never followed (a loop or a copy of somewhere else entirely).
+            if no_filter || !(filter.excluded(&r) || filter.dir_excluded(&r)) {
+                out.push(Entry { rel: r, path: ent.path(), len: 0, time, skip: Skip::Link });
+            }
+            continue;
+        }
         if md.is_dir() {
             if no_filter || !filter.dir_excluded(&r) {
                 subs.push((ent.path(), r));
             }
         } else if no_filter || !filter.excluded(&r) {
-            out.push(Entry { rel: r, path: ent.path(), len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
+            let skip = if is_cloud_only(&md) { Skip::Cloud } else { Skip::No };
+            out.push(Entry { rel: r, path: ent.path(), len: md.len(), time, skip });
         }
     }
 }
@@ -315,6 +349,13 @@ fn scan_dir(dir: &Path, rel: &str, filter: &Filter, out: &mut Vec<Entry>, subs: 
 /// Lists files under `root` (relative path with '/', full path, size, modified). Links and junctions are not followed.
 /// A folder or an entry that cannot be read goes to `errors`: the list is then incomplete.
 fn list(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<Entry> {
+    only_files(list_all(root, filter, errors))
+}
+fn only_files(v: Vec<Entry>) -> Vec<Entry> {
+    v.into_iter().filter(|e| e.skip == Skip::No).collect()
+}
+/// `list` plus the links and the cloud-only files that were met (marked with `skip`).
+fn list_all(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<Entry> {
     let mut out = vec![];
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -326,9 +367,12 @@ fn list(root: &Path, filter: &Filter, errors: &mut Vec<String>) -> Vec<Entry> {
 /// The same as `list`, with several threads reading different folders at once. Reading a folder is mostly
 /// waiting (for the file system and for virus scanners), so this is several times faster than one thread.
 fn list_par(root: &Path, filter: &Filter, threads: usize, errors: &mut Vec<String>) -> Vec<Entry> {
+    only_files(list_par_all(root, filter, threads, errors))
+}
+fn list_par_all(root: &Path, filter: &Filter, threads: usize, errors: &mut Vec<String>) -> Vec<Entry> {
     use std::sync::{Condvar, Mutex};
     if threads <= 1 {
-        return list(root, filter, errors);
+        return list_all(root, filter, errors);
     }
     // (folders waiting, folders being read right now)
     let state: Mutex<(Vec<(PathBuf, String)>, usize)> = Mutex::new((vec![(root.to_path_buf(), String::new())], 0));
@@ -445,11 +489,15 @@ pub struct Plan {
     refused: bool,
     /// Gone from the source but kept in the kit (see MASS_GONE).
     held: u64,
+    /// Links and junctions met in the source (full paths), not followed.
+    pub links: Vec<String>,
+    /// Cloud files not on this computer: not copied, their copies in the kit are kept.
+    cloud: u64,
 }
 
 impl Plan {
     fn new(dst: PathBuf, versions: Option<PathBuf>) -> Plan {
-        Plan { dst, versions, tasks: vec![], extras: vec![], parts: vec![], problems: 0, refused: false, held: 0 }
+        Plan { dst, versions, tasks: vec![], extras: vec![], parts: vec![], problems: 0, refused: false, held: 0, links: vec![], cloud: 0 }
     }
     pub fn bytes(&self) -> u64 {
         self.tasks.iter().map(|t| t.len).sum()
@@ -510,7 +558,7 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
             (l, derr)
         });
         let files: Vec<Entry> = if only.is_empty() {
-            list_par(&src, &filter, threads, errors)
+            list_par_all(&src, &filter, threads, errors)
         } else {
             let mut v = vec![];
             for f in only {
@@ -521,7 +569,10 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
                 }
                 let p = rel_path(&src, rel);
                 match fs::metadata(&p) {
-                    Ok(md) if md.is_file() => v.push(Entry { rel: rel.to_string(), path: p, len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) }),
+                    Ok(md) if md.is_file() => {
+                        let skip = if is_cloud_only(&md) { Skip::Cloud } else { Skip::No };
+                        v.push(Entry { rel: rel.to_string(), path: p, len: md.len(), time: md.modified().unwrap_or(SystemTime::UNIX_EPOCH), skip })
+                    }
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     // Cannot say whether the file is there: it must not be taken for deleted.
@@ -551,11 +602,30 @@ pub fn plan_sync(src: &Path, dst: &Path, versions: &Path, kit: Option<&Path>, ex
         errors.extend(derr);
     }
 
-    let source_count = files.iter().filter(|f| !is_part(&f.rel)).count();
+    let source_count = files.iter().filter(|f| !is_part(&f.rel) && f.skip != Skip::Link).count();
     let mut matched = 0usize;
     for f in files {
         if is_part(&f.rel) {
             continue; // never a user's file worth saving; would clash with our own temporary names
+        }
+        match f.skip {
+            Skip::No => {}
+            // Not followed; whatever the kit has under that name stays (it may be a folder that became a link).
+            Skip::Link => {
+                let key = f.rel.to_lowercase();
+                let under = format!("{}/", key);
+                dmap.retain(|k, _| *k != key && !k.starts_with(&under));
+                plan.links.push(f.path.to_string_lossy().trim_start_matches(r"\\?\").to_string());
+                continue;
+            }
+            // Only in the cloud now: not downloaded, and the copy in the kit is not taken for deleted.
+            Skip::Cloud => {
+                if dmap.remove(&f.rel.to_lowercase()).is_some() {
+                    matched += 1;
+                }
+                plan.cloud += 1;
+                continue;
+            }
         }
         let target = rel_path(&dst, &f.rel);
         let (mut replaces, mut skip) = (false, false);
@@ -873,7 +943,7 @@ fn prune_parents(path: &Path, stop: &Path) {
 
 /// Does what the plan says. With `dry` only counts.
 pub fn execute(plan: &Plan, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> Stats {
-    let mut st = Stats { errors: plan.problems, held: plan.held, ..Default::default() };
+    let mut st = Stats { errors: plan.problems, held: plan.held, links: plan.links.len() as u64, cloud: plan.cloud, ..Default::default() };
     if plan.refused {
         return st;
     }
@@ -1001,7 +1071,7 @@ pub fn measure(path: &Path, limit_ms: u128) -> (u64, bool) {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 if let Ok(md) = ent.metadata() {
-                    if is_reparse(&md) {
+                    if is_link(&md) || is_cloud_only(&md) {
                         continue;
                     }
                     if md.is_dir() {
@@ -1591,7 +1661,7 @@ mod tests {
         let _ = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(elsewhere.join("loop")).arg(&src).output();
         let mut errs = vec![];
         let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs);
-        assert_eq!((st.copied, st.errors), (1, 0), "{:?}", errs);
+        assert_eq!((st.copied, st.errors, st.links), (1, 0, 1), "{:?}", errs);
         assert_eq!(tree(&dst), vec![("real.txt".to_string(), b"real".to_vec())]);
         // removing the junction does not delete what it pointed to
         let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(src.join("link")).output();
@@ -1773,5 +1843,56 @@ mod tests {
         drop(first);
         assert!(!kit.join(".rk-lock").exists(), "the lock file goes away with the run");
         assert!(crate::sys::lock_kit(&kit).is_some());
+    }
+
+    fn attrib(args: &[&str], p: &Path) {
+        let ok = std::process::Command::new("attrib").args(args).arg(p).output().map(|o| o.status.success()).unwrap_or(false);
+        assert!(ok, "attrib {:?} {}", args, p.display());
+    }
+
+    // Finding 15: a cloud file that is not on this computer (OneDrive "Files On-Demand") is not downloaded,
+    // and its copy in the kit is not taken for deleted.
+    #[test]
+    fn cloud_only_files_are_not_downloaded_and_their_copies_stay() {
+        let b = base("cloud");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("here.txt"), "here");
+        put(&src.join("was here.txt"), "copied while it was on the computer");
+        let c = ctl(2);
+        sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        // OneDrive freed the space: the file is only in the cloud now; a new one never was downloaded
+        put(&src.join("new in cloud.txt"), "cloud");
+        attrib(&["+O"], &src.join("was here.txt"));
+        attrib(&["+O"], &src.join("new in cloud.txt"));
+        let mut errs = vec![];
+        let st = sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
+        attrib(&["-O"], &src.join("was here.txt"));
+        attrib(&["-O"], &src.join("new in cloud.txt"));
+        assert_eq!((st.copied, st.versioned, st.errors, st.cloud), (0, 0, 0, 2), "{:?}", errs);
+        assert_eq!(fs::read_to_string(dst.join("was here.txt")).unwrap(), "copied while it was on the computer");
+        assert!(!dst.join("new in cloud.txt").exists());
+        assert!(!ver.exists(), "nothing went to versions");
+    }
+
+    // A folder that was copied before and is now a junction: its copy in the kit stays, the link is reported.
+    #[test]
+    fn a_folder_that_became_a_link_keeps_its_copy() {
+        let b = base("becamelink");
+        let (src, dst, ver, elsewhere) = (b.join("src"), b.join("dst"), b.join("ver"), b.join("elsewhere"));
+        put(&src.join("docs").join("a.txt"), "a");
+        put(&src.join("top.txt"), "top");
+        let c = ctl(2);
+        sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
+        fs::rename(src.join("docs"), &elsewhere).unwrap();
+        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(src.join("docs")).arg(&elsewhere).output().map(|o| o.status.success()).unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let mut errs = vec![];
+        let st = sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
+        let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(src.join("docs")).output();
+        assert_eq!((st.links, st.versioned, st.errors), (1, 0, 0), "{:?}", errs);
+        assert!(dst.join("docs").join("a.txt").is_file());
+        assert!(elsewhere.join("a.txt").is_file());
     }
 }

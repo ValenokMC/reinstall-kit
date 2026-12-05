@@ -158,13 +158,13 @@ fn stopped_update_leaves_the_kit_whole_and_exits_with_4() {
         put_bytes(&sb.src.join(format!("many/d0/f{}.bin", f)), &noise(999, 100 + f));
     }
     let new = tree(&sb.src);
-    let r = run_job(|o| crate::update::run(false, false, o), |m, out| {
-        if let Msg::Bytes(done, _) = m {
-            if *done > 0 {
-                out.stop_flag().store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-    });
+    let r = run_job(
+        |o| {
+            o.stop_at_first_bytes();
+            crate::update::run(false, false, o)
+        },
+        |_, _| {},
+    );
     assert_eq!(r.code, 4, "{}", r.text());
     assert!(find_parts(&kit).is_empty(), "no half-copied file is left");
     assert_eq!(fs::read(kit.join("_updated.txt")).unwrap(), stamp, "a stopped run is not an update");
@@ -194,14 +194,11 @@ fn stopped_restore_leaves_whole_files_and_exits_with_4() {
     fs::remove_dir_all(&sb.src).unwrap();
     let kit = Sandbox::kit(&place);
     let r = run_job(
-        |o| crate::restore::run(kit.to_string_lossy().into_owned(), false, vec!["folders".into()], o),
-        |m, out| {
-            if let Msg::Bytes(done, _) = m {
-                if *done > 0 {
-                    out.stop_flag().store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
+        |o| {
+            o.stop_at_first_bytes();
+            crate::restore::run(kit.to_string_lossy().into_owned(), false, vec!["folders".into()], o)
         },
+        |_, _| {},
     );
     assert_eq!(r.code, 4, "{}", r.text());
     for (rel, bytes) in tree(&sb.src) {
@@ -496,11 +493,19 @@ fn a_file_that_cannot_be_read_is_an_error_not_a_deletion() {
         assert!(find_parts(&kit).is_empty());
         assert_eq!(sb.journal().lines().count(), journal_lines + 1);
         assert!(app_logs(&sb) >= 1, "the errors are written to a log");
+        // the stamp alone would still look fresh enough to Check: the note in the kit says otherwise
+        age(&kit.join("_updated.txt"), 3600);
+        assert!(kit.join(crate::update::ERRORS_FILE).is_file());
+        let c = sb.check();
+        assert_eq!(c.code, 1, "{}", c.text());
+        assert!(c.text().contains("chk.dest.errors"), "{}", c.text());
     }
-    // next time the file is free: copied, stamp written
+    // next time the file is free: copied, stamp written, the note is gone
     assert_eq!(sb.update(false, false).code, 0);
     assert_eq!(fs::read_to_string(data(&place).join("a.txt")).unwrap(), "alpha, but longer and changed");
     assert!(mtime(&kit.join("_updated.txt")).elapsed().unwrap().as_secs() < 3600);
+    assert!(!kit.join(crate::update::ERRORS_FILE).exists());
+    assert!(!sb.check().text().contains("chk.dest.errors"));
 }
 fn app_logs(sb: &Sandbox) -> usize {
     fs::read_dir(sb.app.join("logs")).map(|r| r.flatten().filter(|e| e.metadata().map(|m| m.len() > 0).unwrap_or(false)).count()).unwrap_or(0)
@@ -851,4 +856,23 @@ fn a_dry_restore_reads_the_inventory_and_runs_nothing() {
     // a step that is not selected is said to be skipped
     let r = run_job(|o| crate::restore::run(kit.to_string_lossy().into_owned(), true, vec!["folders".into()], o), |_, _| {});
     assert!(r.text().contains("rst.skip"));
+}
+
+// Finding 13: folders put into _versions by hand are named by Check and never removed by the clean-up.
+#[test]
+fn hand_made_folders_in_versions_are_named_and_kept() {
+    let sb = Sandbox::new("verfolders");
+    fill(&sb);
+    let place = sb.marked_place("disk");
+    sb.settings(&[&place], json!({ "keepVersionsDays": 0 }));
+    assert_eq!(sb.update(false, false).code, 0);
+    let ver = Sandbox::kit(&place).join("_versions");
+    put(&ver.join("2001-01-01").join("old.txt"), "old");
+    put(&ver.join("my notes").join("keep.txt"), "mine");
+    let _ = fs::remove_file(Sandbox::kit(&place).join("_updated.txt"));
+    assert_eq!(sb.update(false, false).code, 0);
+    assert!(!ver.join("2001-01-01").exists(), "an old day goes away (0 days counts as 1)");
+    assert!(ver.join("my notes").join("keep.txt").is_file(), "a folder that is not a date stays");
+    let c = sb.check();
+    assert!(c.text().contains("chk.versions.other"), "{}", c.text());
 }

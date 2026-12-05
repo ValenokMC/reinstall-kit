@@ -117,6 +117,10 @@ fn main() {
             if sys::root_of(&place).is_none() {
                 let _ = writeln!(std::io::stdout(), "{}", tr!("wiz.err.badpath", place));
                 2
+            } else if !std::path::Path::new(&place).is_dir() {
+                // A typo must not create a folder that then looks like a disk for copies.
+                let _ = writeln!(std::io::stdout(), "{}", tr!("mark.nofolder", place));
+                2
             } else {
                 match disk::mark(&place) {
                     Ok(()) => {
@@ -152,9 +156,18 @@ fn main() {
         }
         "--scan" => {
             let (tx, _rx) = channel();
+            // Broken settings: still scan (as with none), but say so on stderr, where it does not spoil the JSON.
+            let broken = Settings::load_checked(&settings::settings_path()).err();
+            if let Some(e) = &broken {
+                let _ = writeln!(std::io::stderr(), "{}", tr!("upd.badsettings", e));
+            }
             let r = scan::scan(s.as_ref(), &Out::new(tx, None));
             let _ = writeln!(std::io::stdout(), "{}", serde_json::to_string_pretty(&r).unwrap_or_default());
-            0
+            if broken.is_some() {
+                1
+            } else {
+                0
+            }
         }
         // The window takes only these; anything else starting with "--" is a mistyped command, not a reason
         // to open a window (a script that calls the program must get an answer and an exit code).

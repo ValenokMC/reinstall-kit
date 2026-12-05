@@ -147,11 +147,21 @@ impl App {
             VerdictKind::Stale(i) => v(Tone::Warn, Some(widgets::I_WARN), tr!("st.stale.t"), tr!("ui.v.stale.s", name(i), when(list[i].updated.unwrap_or(now)))),
             VerdictKind::New => v(Tone::Acc, Some(widgets::I_INFO), tr!("ui.v.new.t"), tr!("ui.v.new.s")),
             VerdictKind::Ok => {
+                let last = list.iter().filter(|i| matches!(i.place, Place::Ready(_))).filter_map(|i| i.updated).min().unwrap_or(now);
+                // The last copy somewhere did not go through completely.
+                if let Some(n) = list.iter().position(|i| matches!(i.place, Place::Ready(_)) && i.errors.is_some()) {
+                    let at = list[n].errors.clone().unwrap_or_default();
+                    return v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.attention"), tr!("ui.v.errors.s", name(n), at));
+                }
+                let scheduled = self.settings.as_ref().map_or(false, |s| s.schedule.enabled);
+                // The settings say "every day", but there is no such task in Task Scheduler (or it is off).
+                if scheduled && self.places.as_ref().and_then(|p| p.task) == Some(false) {
+                    return v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.attention"), format!("{} {}", tr!("ui.v.ok.s", when(last)), tr!("ui.v.notask")));
+                }
                 let next = match &self.settings {
                     Some(s) if s.schedule.enabled => tr!("ui.v.next", s.schedule.time),
                     _ => tr!("ui.v.manual"),
                 };
-                let last = list.iter().filter(|i| matches!(i.place, Place::Ready(_))).filter_map(|i| i.updated).min().unwrap_or(now);
                 v(Tone::Ok, Some(widgets::I_CHECK), tr!("ui.v.ok.t"), format!("{} {}", tr!("ui.v.ok.s", when(last)), next))
             }
         }

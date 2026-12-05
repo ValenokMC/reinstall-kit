@@ -209,7 +209,7 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
         }
         let is_secret = a.group == "secrets";
         let dest = if is_secret { format!("files\\secrets\\{}", a.id) } else { format!("files\\apps\\{}", a.id) };
-        let mut item = new_item(&a.id, &a.group, &a.name, &a.path, dest);
+        let mut item = new_item(&a.id, &a.group, &crate::settings::catalog_title(&a.id, &a.name), &a.path, dest);
         item.exclude = a.exclude.clone();
         item.files = a.files.clone();
         item.secret = is_secret || a.secret;

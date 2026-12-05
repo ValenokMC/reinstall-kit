@@ -75,6 +75,19 @@ macro_rules! tr {
     ($key:expr, $($arg:expr),+ $(,)?) => { $crate::lang::tf($key, &[$(&$arg as &dyn std::fmt::Display),+]) };
 }
 
+/// "40 s", "3 min", "1 h 05 min" (a quick copy used to say "took 0 min").
+pub fn fmt_duration(secs: u64) -> String {
+    if secs < 60 {
+        return tf("dur.s", &[&secs.max(1)]);
+    }
+    let mins = (secs + 30) / 60;
+    if mins < 60 {
+        tf("dur.m", &[&mins])
+    } else {
+        tf("dur.hm", &[&(mins / 60), &format!("{:02}", mins % 60)])
+    }
+}
+
 pub fn fmt_size(b: u64) -> String {
     let b = b as f64;
     if b >= 1099511627776.0 {
@@ -119,6 +132,20 @@ mod tests {
         assert_eq!(super::fmt_size(6327 * 1024 * 1024 * 1024), "6.2 TB");
         assert_eq!(super::fmt_size(8 * 1024 * 1024 * 1024 * 1024), "8.0 TB");
         super::init("ru");
+    }
+
+    #[test]
+    fn durations_read_well() {
+        use super::fmt_duration;
+        crate::lang::init("ru");
+        assert_eq!(fmt_duration(0), "1 с");
+        assert_eq!(fmt_duration(42), "42 с");
+        assert_eq!(fmt_duration(89), "1 мин");
+        assert_eq!(fmt_duration(91), "2 мин");
+        assert_eq!(fmt_duration(3599), "1 ч 00 мин");
+        assert_eq!(fmt_duration(3600 + 5 * 60), "1 ч 05 мин");
+        crate::lang::init("en");
+        assert_eq!(fmt_duration(42), "42 s");
     }
 
     #[test]

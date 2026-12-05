@@ -22,6 +22,18 @@ pub fn pad(s: &str, n: usize) -> String {
     }
 }
 
+/// Left in the kit by an update that had errors; removed by the next one without errors.
+pub const ERRORS_FILE: &str = "_errors.txt";
+
+/// When the last update of the kit had errors: (date and time, path of its log).
+pub fn last_errors(kit: &Path) -> Option<(String, String)> {
+    let text = fs::read_to_string(kit.join(ERRORS_FILE)).ok()?;
+    let mut lines = text.lines();
+    let when = lines.next().unwrap_or("").trim().to_string();
+    let log = lines.nth(1).unwrap_or("").trim().to_string();
+    Some((when, log))
+}
+
 pub fn journal(text: &str) {
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(app_dir().join("journal.txt")) {
         let _ = writeln!(f, "{} {}", Local::now().format("%Y-%m-%d %H:%M"), text);
@@ -408,13 +420,18 @@ fn copy_program_into(kit: &Path) {
 }
 
 /// Old versions and old logs are removed, so nothing piles up.
+/// A folder of "_versions" made by the program: its name is a date, 2026-01-31. Anything else there was
+/// put by hand and is never removed (Check names it).
+pub fn is_day_folder(name: &str) -> bool {
+    name.len() == 10 && name.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() })
+}
+
 fn prune(kit: &Path, keep_days: i64) {
     let limit = (Local::now().date_naive() - chrono::Duration::days(keep_days)).format("%Y-%m-%d").to_string();
     if let Ok(rd) = fs::read_dir(kit.join("_versions")) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let is_date = name.len() == 10 && name.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
-            if is_date && name < limit {
+            if is_day_folder(&name) && name < limit {
                 let _ = fs::remove_dir_all(crate::sync::long(&e.path()));
             }
         }
@@ -701,6 +718,13 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                 if st.held > 0 {
                     out.line(tr!("upd.held", job.title, st.held));
                 }
+                if st.links > 0 {
+                    out.line(tr!("upd.links", job.title, st.links));
+                    append_log(&log, &plan.links.iter().map(|l| tr!("upd.link.log", l)).collect::<Vec<_>>());
+                }
+                if st.cloud > 0 {
+                    out.line(tr!("upd.cloud", job.title, st.cloud));
+                }
                 if ctl.place_lost() {
                     break;
                 }
@@ -752,8 +776,8 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
             }
 
             let free = sys::root_of(&kit_s).and_then(|r| sys::free_space(&r)).map(|f| f.0).unwrap_or(0);
-            let mins = (started.elapsed().as_secs_f64() / 60.0).round() as u64;
-            let mut sum = tr!("upd.sum", place, total.copied, fmt_size(total.bytes), total.versioned, total.errors, mins, fmt_size(free));
+            let took = crate::lang::fmt_duration(started.elapsed().as_secs());
+            let mut sum = tr!("upd.sum", place, total.copied, fmt_size(total.bytes), total.versioned, total.errors, took, fmt_size(free));
             if dry {
                 sum = format!("{} {}", sum, tr!("upd.dry"));
             }
@@ -768,6 +792,13 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
             if !dry && total.errors == 0 {
                 let text = format!("{}\r\n{}\r\n\r\n{}\r\n", Local::now().format("%Y-%m-%d %H:%M"), sum, rows.join("\r\n"));
                 write_text(&kit.join("_updated.txt"), &text);
+                let _ = fs::remove_file(kit.join(ERRORS_FILE));
+            }
+            // A copy with errors leaves a note in the kit, so that Check and the window can say so
+            // (the stamp above stays as it was: the kit is as fresh as the last copy without errors).
+            if !dry && total.errors > 0 {
+                let text = format!("{}\r\n{}\r\n{}\r\n", Local::now().format("%Y-%m-%d %H:%M"), sum, log.display());
+                write_text(&kit.join(ERRORS_FILE), &text);
             }
         }
         -1

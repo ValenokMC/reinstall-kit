@@ -71,6 +71,8 @@ struct PlaceInfo {
     place: Place,
     updated: Option<SystemTime>,
     drive: Option<sys::Drive>,
+    /// The last update there had errors: when (as written in the kit's note).
+    errors: Option<String>,
 }
 
 struct Places {
@@ -80,6 +82,9 @@ struct Places {
     marked: Vec<String>,
     /// The first place that holds a kit (for Restore).
     kit: Option<(String, Option<SystemTime>)>,
+    /// The daily task in Task Scheduler: Some(true) there and on, Some(false) missing or off,
+    /// None not looked at (test runs with RK_NO_SCHEDULER=1).
+    task: Option<bool>,
 }
 
 struct Row {
@@ -568,6 +573,7 @@ impl App {
             return;
         }
         let dests = self.settings.as_ref().map(|s| s.dests()).unwrap_or_default();
+        let look_at_task = self.env.scheduler && self.settings.as_ref().map_or(false, |s| s.schedule.enabled);
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         self.places_rx = Some(rx);
@@ -581,10 +587,12 @@ impl App {
                 .map(|c| {
                     let place = disk::resolve(&c);
                     let mut updated = None;
+                    let mut errors = None;
                     let path = match &place {
                         Place::Ready(p) => {
                             let k = Path::new(p).join(KIT_FOLDER);
                             updated = std::fs::metadata(k.join("_updated.txt")).and_then(|m| m.modified()).ok();
+                            errors = crate::update::last_errors(&k).map(|(when, _)| when);
                             if kit.is_none() && k.join("files").is_dir() {
                                 kit = Some((k.to_string_lossy().into_owned(), updated));
                             }
@@ -593,10 +601,11 @@ impl App {
                         _ => c.clone(),
                     };
                     let drive = sys::root_of(&path).and_then(|r| drives.iter().find(|d| d.root.eq_ignore_ascii_case(&r)).cloned());
-                    PlaceInfo { configured: c, place, updated, drive }
+                    PlaceInfo { configured: c, place, updated, drive, errors }
                 })
                 .collect();
-            let _ = tx.send(Places { list, drives, marked, kit });
+            let task = if look_at_task { Some(sys::scheduled_state() == Some(true)) } else { None };
+            let _ = tx.send(Places { list, drives, marked, kit, task });
             ctx.request_repaint();
         });
     }

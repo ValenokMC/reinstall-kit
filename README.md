@@ -83,7 +83,7 @@ and you can edit it by hand:
 | --- | --- |
 | `destinations` | One or two places for the copy. A `ReinstallKit` folder lives inside each. The place is found by the marker file `ReinstallKit\.reinstallkit-disk`, not by the drive letter - see below. |
 | `secretsOnlyEncrypted` | `true`: items marked `secret` go only to a BitLocker-protected drive. On a drive that is not protected, secrets already saved there earlier are removed from the kit and from `_versions` (the only place where the program really deletes files, and only secret paths of the items inside the kit). They are removed only by an update you start yourself and only when Windows says plainly that the drive has no BitLocker; the scheduled run and a drive whose state is unclear (a network folder, BitLocker suspended) only stop new copies and say that the old ones are kept. |
-| `keepVersionsDays` | How many days previous versions of files are kept. |
+| `keepVersionsDays` | How many days previous versions of files are kept (at least 1: `0` counts as 1 day). Only date-named folders of `_versions` are removed; Check names any other folder there but leaves it alone. |
 | `copyThreads` | How many files are copied side by side (small ones; default 4, `1` = one by one). The upper limit: on a stick, a hard disk or an unknown disk the program uses at most 2, on a network share 1, and the scheduled run at most 2 at low priority. See `docs/perf.md`. |
 | `schedule` | `enabled` and `time` of the daily update. |
 | `theme` | `auto` (as in Windows), `light` or `dark`. |
@@ -125,7 +125,7 @@ Tested on Windows 11: build, scanning, setup, updating into a folder, versions a
 Check, Restore in "Just show" mode, the installer, the daily task in Task Scheduler, and the automatic run
 with its notification.
 
-Version 1.1 adds 116 automatic tests (`cargo test`): the full update -> check -> restore cycle in temporary folders
+Version 1.1 adds 121 automatic tests (`cargo test`): the full update -> check -> restore cycle in temporary folders
 with a byte-for-byte comparison of what was restored, interruption and stop, broken settings, bad `dest`, secrets,
 disks with and without the marker, plus every screen of the window in both themes, two sizes and two languages
 (frames are drawn without a window or GPU) and text contrast.
@@ -156,6 +156,12 @@ Until you have tried a restore yourself, keep another backup of the things you c
   (a lock file `.rk-lock` in the kit, gone when the run ends), and if the drive is unplugged during an update and another drive
   takes its letter, the update stops instead of writing to the wrong drive. An unknown option (say `--version`) prints a short
   message and exits with code 2.
+- **OneDrive and links:** folders kept by OneDrive are copied like any other. A file that is only in the cloud (not on
+  this computer) is not downloaded; its copy already in the kit stays, and the update says how many there were.
+  Symbolic links and junctions are not followed (that would copy another folder, or loop); the update says how many it
+  met and lists them in the copy log.
+- **Errors are not forgotten:** an update with errors leaves `_errors.txt` in the kit; Check and the window report it
+  until an update goes through cleanly. `--mark` refuses a folder that does not exist (a typo must not create one).
 - For some jobs it calls tools that Windows or you already have: `winget`, `code`, `pip`, `npm`, `git`, `wsl`,
   `netsh`, `pnputil`, `reg`. Nothing is downloaded.
 - Texts are in [assets/lang](assets/lang); the catalog of programs is in [assets/catalog.json](assets/catalog.json).

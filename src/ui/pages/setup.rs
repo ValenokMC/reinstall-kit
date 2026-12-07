@@ -1,4 +1,5 @@
-//! What · Where · When: the menu pages and the three wizard steps share the same bodies.
+//! What · Where · When: the pages behind the Home cards and the three wizard steps share the same bodies.
+use super::super::theme::sz;
 use super::super::theme::{font, semi, Tone};
 use super::super::widgets::{self, Chip, DiskCard, Kind, Lead, Row, Tri};
 use super::super::{place_name, plural, App};
@@ -7,6 +8,16 @@ use crate::{lang, sys, tr};
 use eframe::egui::{self, Align, Layout};
 
 const DAY_MINUTES: u32 = 24 * 60;
+/// The steps of "keep old versions of files", days.
+const DAYS: [u32; 7] = [7, 14, 30, 60, 90, 180, 365];
+
+/// The next value of `days` up (step > 0) or down: the nearest one in `DAYS`, so a hand-written number
+/// in between also works.
+pub(in super::super) fn step_days(days: u32, step: i32) -> u32 {
+    let i = DAYS.iter().position(|d| *d >= days).unwrap_or(DAYS.len() - 1) as i32;
+    let j = if step < 0 { i - 1 } else if DAYS[i as usize] == days { i + 1 } else { i };
+    DAYS[j.clamp(0, DAYS.len() as i32 - 1) as usize]
+}
 
 /// The place is the whole disk `root` (not a folder on it).
 fn is_disk(place: &str, root: &str) -> bool {
@@ -22,7 +33,7 @@ impl App {
     /// How many things are ticked and how big they are.
     fn picked(&self) -> (usize, u64) {
         let Some(d) = &self.draft else { return (0, 0) };
-        let on = d.rows.iter().filter(|r| r.on && r.enabled);
+        let on = d.rows.iter().enumerate().filter(|(i, r)| r.on && r.enabled && !super::super::covered(&d.rows, *i)).map(|(_, r)| r);
         on.fold((0, 0), |(n, b), r| (n + 1, b + r.bytes))
     }
     fn picked_text(&self) -> String {
@@ -89,13 +100,13 @@ impl App {
                 for (i, n) in names.iter().enumerate().rev() {
                     let k = i as u8 + 1;
                     let (fg, bg) = if k == step { (th.onacc, th.acc) } else if k < step { (th.ok, th.okbg) } else { (th.t2, th.ctl) };
-                    widgets::text(ui, n, if k == step { semi(14.0) } else { font(14.0) }, if k == step { th.t } else { th.t2 });
+                    widgets::text(ui, n, if k == step { semi(sz::BODY) } else { font(sz::BODY) }, if k == step { th.t } else { th.t2 });
                     let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                     ui.painter().circle_filled(r.center(), 12.0, bg);
                     if k < step {
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, widgets::I_CHECK, super::super::theme::icons(12.0), fg);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, widgets::I_CHECK, super::super::theme::icons(sz::ICON_XS), fg);
                     } else {
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, k.to_string(), semi(12.0), fg);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, k.to_string(), semi(sz::SMALL), fg);
                     }
                     if i > 0 {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
@@ -105,14 +116,16 @@ impl App {
             });
         });
         let (t, s) = match step {
-            1 => (tr!("wiz.where"), tr!("ui.wiz.where.s")),
+            1 => (tr!("wiz.where"), String::new()),
             2 => (tr!("wiz.what"), tr!("ui.wiz.what.s")),
             _ => (tr!("ui.when.t"), tr!("ui.wiz.when.s")),
         };
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            widgets::text(ui, &t, semi(20.0), th.t);
-            widgets::para(ui, &s, th.t2);
+            widgets::text(ui, &t, semi(sz::H2), th.t);
+            if !s.is_empty() {
+                widgets::para(ui, &s, th.t2);
+            }
         });
         match step {
             1 => self.where_body(ui),
@@ -144,7 +157,7 @@ impl App {
                     2 if self.draft.as_ref().map(|d| d.ready).unwrap_or(false) => self.picked_text(),
                     _ => String::new(),
                 };
-                widgets::text(ui, &left, font(14.0), th.t2);
+                widgets::text(ui, &left, font(sz::BODY), th.t2);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if step < 3 {
                         let ok = step != 1 || !dest1.is_empty();
@@ -159,8 +172,8 @@ impl App {
                     }
                 });
             } else {
-                widgets::text(ui, &widgets::I_INFO.to_string(), super::super::theme::icons(16.0), th.acct);
-                widgets::text(ui, &tr!("ui.unsaved"), font(14.0), th.t);
+                widgets::glyph(ui, widgets::I_INFO, super::super::theme::icons(sz::ICON), th.acct);
+                widgets::text(ui, &tr!("ui.unsaved"), font(sz::BODY), th.t);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::button(ui, &th, Kind::Primary, None, &save_label, can_save).clicked() {
                         self.save();
@@ -180,7 +193,7 @@ impl App {
         let Some(p) = &self.places else {
             ui.horizontal(|ui| {
                 widgets::spinner(ui, 16.0, th.acc);
-                widgets::text(ui, &tr!("ui.where.looking"), font(14.0), th.t2);
+                widgets::text(ui, &tr!("ui.where.looking"), font(sz::BODY), th.t2);
             });
             return;
         };
@@ -190,13 +203,52 @@ impl App {
         let show2 = self.draft.as_ref().map(|d| d.show2 || !d.dest2.trim().is_empty()).unwrap_or(false);
         if show2 {
             ui.horizontal(|ui| {
-                widgets::text(ui, &tr!("ui.where.second"), semi(16.0), th.t);
-                widgets::text(ui, &tr!("ui.where.second.s"), font(14.0), th.t2);
+                widgets::text(ui, &tr!("ui.where.second"), semi(sz::LEAD), th.t);
+                widgets::text(ui, &tr!("ui.where.second.s"), font(sz::BODY), th.t2);
             });
             self.disk_grid(ui, 2, &drives, &marked);
         } else if widgets::button(ui, &th, Kind::Secondary, Some(widgets::I_ADD), &tr!("ui.where.add2"), true).clicked() {
             if let Some(d) = &mut self.draft {
                 d.show2 = true;
+            }
+        }
+        self.enc_block(ui);
+    }
+
+    /// Keys and tokens only to an encrypted disk, and what that means with the disks chosen.
+    fn enc_block(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let wizard = self.wizard.is_some();
+        let Some(d) = &self.draft else { return };
+        let enc_only = d.secrets_enc;
+        let mut flip_enc = false;
+        widgets::setting_row(ui, &th, widgets::I_LOCK, &tr!("ui.when.enc"), &tr!("ui.when.enc.s"), |ui| {
+            if widgets::switch(ui, &th, &tr!("ui.when.enc"), enc_only, true).clicked() {
+                flip_enc = true;
+            }
+        });
+        let secret_on = d.rows.iter().any(|r| r.on && r.secret) || (!d.ready && self.settings.as_ref().map(|s| s.items.iter().any(|i| i.enabled && i.secret)).unwrap_or(false));
+        let dests: Vec<String> = [&d.dest1, &d.dest2].iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let enc = dests.iter().find(|p| self.drive_of(p).map(|dr| dr.enc).unwrap_or(false)).cloned();
+        if secret_on {
+            if enc_only {
+                match &enc {
+                    Some(p) => widgets::banner(ui, &th, Tone::Ok, &tr!("ui.when.enc.ok", self.dest_name(p))),
+                    None => {
+                        let first = dests.first().map(|p| self.dest_name(p)).unwrap_or_default();
+                        widgets::banner(ui, &th, Tone::Warn, &tr!("ui.when.enc.none", first));
+                    }
+                }
+            } else {
+                widgets::banner(ui, &th, Tone::Warn, &tr!("ui.when.enc.plain"));
+            }
+        }
+        if flip_enc {
+            if let Some(d) = &mut self.draft {
+                d.secrets_enc = !d.secrets_enc;
+            }
+            if !wizard {
+                self.dirty = true;
             }
         }
     }
@@ -311,12 +363,12 @@ impl App {
             }
             ui.horizontal(|ui| {
                 widgets::spinner(ui, 16.0, th.acc);
-                widgets::text(ui, &self.scan_status, font(14.0), th.t2);
+                widgets::text(ui, &self.scan_status, font(sz::BODY), th.t2);
             });
             for _ in 0..5 {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
                 let a = ((ui.input(|i| i.time) * 2.0).sin() * 0.5 + 0.5) as f32;
-                ui.painter().rect_filled(r, egui::Rounding::same(12.0), widgets::mix(th.card, th.cardh, a));
+                ui.painter().rect_filled(r, egui::Rounding::same(sz::R_CARD), widgets::mix(th.card, th.cardh, a));
             }
             widgets::tick(ui);
             return;
@@ -341,15 +393,17 @@ impl App {
                 }
             }
             let txt = self.picked_text();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| widgets::text(ui, &txt, font(14.0), th.t2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| widgets::text(ui, &txt, font(sz::BODY), th.t2));
         });
-        let projects_inside = self.draft.as_ref().map(|d| d.projects_inside).unwrap_or(0);
         let mut add: Option<(String, bool)> = None;
         for g in GROUPS.iter().chain(["system"].iter()) {
             let g = g.to_string();
             let Some(d) = &mut self.draft else { return };
-            let idx: Vec<usize> = d.rows.iter().enumerate().filter(|(_, r)| r.group == g).map(|(i, _)| i).collect();
-            if idx.is_empty() && g != "custom" {
+            let all: Vec<usize> = d.rows.iter().enumerate().filter(|(_, r)| r.group == g).map(|(i, _)| i).collect();
+            // Projects inside ticked personal folders are saved with them: counted in the hint, not listed.
+            let idx: Vec<usize> = all.iter().copied().filter(|i| !super::super::covered(&d.rows, *i)).collect();
+            let inside: usize = all.iter().filter(|i| !idx.contains(i)).map(|i| d.rows[*i].projects).sum();
+            if all.is_empty() && g != "custom" {
                 continue;
             }
             let usable: Vec<usize> = idx.iter().copied().filter(|i| d.rows[*i].enabled).collect();
@@ -371,7 +425,7 @@ impl App {
                     ui.set_min_height(40.0);
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(12.0);
-                    if widgets::checkbox(ui, &th, tri, !usable.is_empty()).on_hover_text(tr!("ui.what.groupall")).clicked() {
+                    if widgets::checkbox(ui, &th, &tr!("ui.what.groupall"), tri, !usable.is_empty()).on_hover_text(tr!("ui.what.groupall")).clicked() {
                         toggle_all = true;
                     }
                     ui.add_space(4.0);
@@ -393,8 +447,8 @@ impl App {
                 if open {
                     let hint_key = format!("grp.hint.{}", g);
                     let mut hint = if lang::has(&hint_key) { tr!(&hint_key) } else { String::new() };
-                    if g == "projects" && projects_inside > 0 {
-                        hint = format!("{} {}", hint, tr!("grp.hint.projects.inside", projects_inside)).trim().to_string();
+                    if inside > 0 {
+                        hint = format!("{} {}", hint, tr!("grp.hint.projects.inside", inside)).trim().to_string();
                     }
                     if !hint.is_empty() {
                         ui.add_space(4.0);
@@ -477,45 +531,26 @@ impl App {
     fn when_body(&mut self, ui: &mut egui::Ui, wizard: bool) {
         let th = self.th;
         let Some(d) = &self.draft else { return };
-        let (sched, enc_only) = (d.schedule, d.secrets_enc);
+        let (sched, days) = (d.schedule, d.days);
         let hhmm = self.hhmm();
         let mut changed = false;
         let mut step_t = 0;
         let mut flip_sched = false;
         widgets::setting_row(ui, &th, widgets::I_SYNC, &tr!("ui.when.daily"), &tr!("ui.when.daily.s"), |ui| {
-            if widgets::switch(ui, &th, sched, true).clicked() {
+            if widgets::switch(ui, &th, &tr!("ui.when.daily"), sched, true).clicked() {
                 flip_sched = true;
             }
-            step_t = widgets::stepper(ui, &th, &hhmm, sched);
+            step_t = widgets::stepper(ui, &th, &tr!("ui.when.daily"), &hhmm, sched);
         });
-        let mut flip_enc = false;
-        widgets::setting_row(ui, &th, widgets::I_LOCK, &tr!("ui.when.enc"), &tr!("ui.when.enc.s"), |ui| {
-            if widgets::switch(ui, &th, enc_only, true).clicked() {
-                flip_enc = true;
-            }
+        let mut step_d = 0;
+        widgets::setting_row(ui, &th, widgets::I_HISTORY, &tr!("ui.set.days"), &tr!("ui.set.days.s"), |ui| {
+            step_d = widgets::stepper(ui, &th, &tr!("ui.set.days"), &plural(days as usize, "ui.pl.day"), true);
         });
-        // What happens to keys and tokens with the disks chosen.
-        let secret_on = d.rows.iter().any(|r| r.on && r.secret) || (!d.ready && self.settings.as_ref().map(|s| s.items.iter().any(|i| i.enabled && i.secret)).unwrap_or(false));
         let dests: Vec<String> = [&d.dest1, &d.dest2].iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        let enc = dests.iter().find(|p| self.drive_of(p).map(|dr| dr.enc).unwrap_or(false)).cloned();
-        if secret_on {
-            if enc_only {
-                match &enc {
-                    Some(p) => widgets::banner(ui, &th, Tone::Ok, &tr!("ui.when.enc.ok", self.dest_name(p))),
-                    None => {
-                        let first = dests.first().map(|p| self.dest_name(p)).unwrap_or_default();
-                        widgets::banner(ui, &th, Tone::Warn, &tr!("ui.when.enc.none", first));
-                    }
-                }
-            } else {
-                widgets::banner(ui, &th, Tone::Warn, &tr!("ui.when.enc.plain"));
-            }
-        }
         if wizard && !dests.is_empty() {
             let (n, b) = self.picked();
             let names: Vec<String> = dests.iter().map(|p| self.dest_name(p)).collect();
             let kit = std::path::Path::new(&self.current_place(&dests[0])).join(crate::settings::KIT_FOLDER).display().to_string();
-            let days = self.settings.as_ref().map(|s| s.keep_versions_days).unwrap_or(crate::settings::Settings::default().keep_versions_days);
             let lines = [
                 (tr!("ui.sum.where"), tr!("ui.sum.where.v", names.join(" + "), kit)),
                 (tr!("ui.sum.what"), if b > 0 { tr!("ui.picked", plural(n, "ui.pl.item"), lang::fmt_size(b)) } else { tr!("ui.picked.n", plural(n, "ui.pl.item")) }),
@@ -523,11 +558,11 @@ impl App {
             ];
             widgets::glass(ui, &th, 16.0, 20.0, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                widgets::text(ui, &tr!("ui.sum.t"), semi(16.0), th.t);
+                widgets::text(ui, &tr!("ui.sum.t"), semi(sz::LEAD), th.t);
                 egui::Grid::new("sum").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
                     for (k, v) in lines {
-                        widgets::text(ui, &k, font(14.0), th.t2);
-                        ui.add(egui::Label::new(egui::RichText::new(v).font(font(14.0)).color(th.t)).wrap());
+                        widgets::text(ui, &k, font(sz::BODY), th.t2);
+                        ui.add(egui::Label::new(egui::RichText::new(v).font(font(sz::BODY)).color(th.t)).wrap());
                         ui.end_row();
                     }
                 });
@@ -539,8 +574,8 @@ impl App {
             d.schedule = !d.schedule;
             changed = true;
         }
-        if flip_enc {
-            d.secrets_enc = !d.secrets_enc;
+        if step_d != 0 {
+            d.days = step_days(d.days, step_d);
             changed = true;
         }
         if step_t != 0 {

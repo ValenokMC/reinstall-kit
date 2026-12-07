@@ -88,6 +88,7 @@ fn scan() -> ScanResult {
         def: true,
         count: 1,
         gone: false,
+        inside: String::new(),
     };
     ScanResult {
         items: vec![
@@ -102,7 +103,6 @@ fn scan() -> ScanResult {
             InvInfo { id: "wsl".into(), available: false, def: false, note: "WSL is not installed".into() },
         ],
         drives: vec![],
-        projects_inside: 3,
         elevated: false,
     }
 }
@@ -230,7 +230,7 @@ fn home_with(ctx: &egui::Context, list: Vec<PlaceInfo>) -> App {
     a
 }
 fn home_keys(_: &App) -> Vec<String> {
-    vec![tr!("ui.update"), tr!("main.check.h"), tr!("ui.nav.home"), tr!("ui.nav.settings")]
+    vec![tr!("ui.update"), tr!("main.check.h"), tr!("ui.nav.home"), tr!("ui.nav.settings"), tr!("ui.card.where"), tr!("ui.card.when"), tr!("pane.about")]
 }
 fn running(ctx: &egui::Context, bytes: bool) -> App {
     let mut a = home_with(ctx, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(3))]);
@@ -349,14 +349,17 @@ fn screens() -> Vec<Screen> {
         Screen { name: "wizard 1 (where)", make: |c| wizard(c, 1), keys: |_| vec![tr!("ui.next")] },
         Screen { name: "wizard 2 (what)", make: |c| wizard(c, 2), keys: |_| vec![tr!("ui.next"), tr!("ui.back")] },
         Screen { name: "wizard 3 (when)", make: |c| wizard(c, 3), keys: |_| vec![tr!("ui.back")] },
-        Screen { name: "what", make: |c| editing(c, Page::What), keys: |_| vec![tr!("ui.nav.what")] },
+        Screen { name: "what", make: |c| editing(c, Page::What), keys: |_| vec![tr!("wiz.what"), tr!("ui.nav.home")] },
         Screen { name: "what (unsaved)", make: |c| {
             let mut a = editing(c, Page::What);
+            // A real change: the days, so the bar stays whatever rows the screen has.
+            let d = a.draft.as_mut().unwrap();
+            d.days += 1;
             a.dirty = true;
             a
         }, keys: |_| vec![tr!("ui.unsaved"), tr!("wiz.cancel")] },
-        Screen { name: "where", make: |c| editing(c, Page::Where), keys: |_| vec![tr!("ui.nav.where")] },
-        Screen { name: "when", make: |c| editing(c, Page::When), keys: |_| vec![tr!("ui.nav.when")] },
+        Screen { name: "where", make: |c| editing(c, Page::Where), keys: |_| vec![tr!("wiz.where"), tr!("ui.when.enc")] },
+        Screen { name: "when", make: |c| editing(c, Page::When), keys: |_| vec![tr!("ui.when.t"), tr!("ui.set.days")] },
         Screen { name: "restore", make: restore, keys: |_| vec![tr!("rst.dlg.dry"), tr!("ui.rst.real")] },
         Screen { name: "restore dry result", make: |c| {
             let mut a = restore(c);
@@ -557,6 +560,72 @@ fn save_runs_once_on_a_double_click_and_never_touches_the_scheduler() {
 }
 
 #[test]
+fn days_of_old_versions_are_saved_from_the_when_page() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let dir = TempDir::new("days");
+    let file = dir.0.join("settings.json");
+    let ctx = new_ctx();
+    let mut a = app_with(&ctx, Ok(Some(settings(&[r"H:\"]))), None, file.clone());
+    a.first_frame = false;
+    a.places = Some(places(vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]));
+    a.last_scan = Some(scan());
+    a.go(Page::When);
+    let d = a.draft.as_mut().unwrap();
+    assert_eq!(d.days, 30);
+    d.days = super::pages::step_days_for_test(d.days, 1);
+    a.dirty = true;
+    a.save();
+    frame(&ctx, &mut a, SIZES[0], vec![]);
+    assert_eq!(Settings::load(&file).expect("written").keep_versions_days, 60);
+}
+
+#[test]
+fn a_change_undone_leaves_nothing_to_save() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let ctx = new_ctx();
+    let mut a = app_with(&ctx, Ok(Some(settings(&[r"H:\"]))), None, std::path::PathBuf::from("unused.json"));
+    a.first_frame = false;
+    a.places = Some(places(vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]));
+    a.last_scan = Some(scan());
+    a.go(Page::When);
+    let d = a.draft.as_mut().unwrap();
+    d.days = super::pages::step_days_for_test(d.days, 1);
+    a.dirty = true;
+    frame(&ctx, &mut a, SIZES[0], vec![]);
+    assert!(a.dirty, "60 days is a change");
+    let d = a.draft.as_mut().unwrap();
+    d.days = super::pages::step_days_for_test(d.days, -1);
+    frame(&ctx, &mut a, SIZES[0], vec![]);
+    assert!(!a.dirty, "back to 30 days: nothing to save");
+}
+
+#[test]
+fn a_click_on_a_row_ticks_it_once() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let ctx = new_ctx();
+    let mut a = editing(&ctx, Page::What);
+    a.first_frame = false;
+    let out = settle(&ctx, &mut a, SIZES[0]);
+    let at = visible(&out, SIZES[0], "Рабочий стол", "what page").center();
+    let state = |a: &App| a.draft.as_ref().unwrap().rows.iter().find(|r| r.title == "Рабочий стол").unwrap().on;
+    let before = state(&a);
+    frame(&ctx, &mut a, SIZES[0], click_at(at));
+    settle(&ctx, &mut a, SIZES[0]);
+    assert_eq!(state(&a), !before, "one click flips the row once");
+    assert!(a.dirty);
+    // As in the real window: the press and the release come in different frames.
+    let ev = click_at(at);
+    frame(&ctx, &mut a, SIZES[0], ev[..2].to_vec());
+    frame(&ctx, &mut a, SIZES[0], vec![]);
+    frame(&ctx, &mut a, SIZES[0], ev[2..].to_vec());
+    settle(&ctx, &mut a, SIZES[0]);
+    assert_eq!(state(&a), before, "the second click flips it back, once");
+}
+
+#[test]
 fn rk_no_scheduler_switches_the_scheduler_off() {
     assert!(scheduler_allowed(None));
     assert!(scheduler_allowed(Some("0")));
@@ -566,6 +635,38 @@ fn rk_no_scheduler_switches_the_scheduler_off() {
 }
 
 // ---- Logic -----------------------------------------------------------------------------------
+
+#[test]
+fn projects_inside_a_personal_folder_follow_that_folder() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let mut sc = scan();
+    let mut p = sc.items[0].clone();
+    p.item = Item { id: r"proj:C:\Users\user\Documents\Code".into(), group: "projects".into(), title: "Code".into(), path: r"C:\Users\user\Documents\Code".into(), dest: r"files\projects\Code".into(), enabled: true, ..Default::default() };
+    p.full = r"C:\Users\user\Documents\Code".into();
+    p.inside = "documents".into();
+    sc.items.push(p);
+    let pi = sc.items.len() - 1;
+    let docs = 0;
+
+    // First run: Documents is ticked by default, so the project is covered: not listed, not saved twice.
+    let mut rows = build_rows(&sc, None);
+    assert!(rows[docs].on && rows[pi].on);
+    assert!(covered(&rows, pi), "hidden while Documents is ticked");
+    // Documents unticked: the project shows up again, still ticked, and is saved on its own.
+    rows[docs].on = false;
+    assert!(!covered(&rows, pi), "listed once Documents is unticked");
+
+    // Saved settings with Documents on: the project had no state of its own and gets the default.
+    let s = settings(&[r"H:\"]);
+    let rows = build_rows(&sc, Some(&s));
+    assert!(rows[pi].on && covered(&rows, pi));
+    // Saved settings without Documents and without the project: the user's choice stays.
+    let mut s2 = settings(&[r"H:\"]);
+    s2.items.retain(|i| i.id != "documents");
+    let rows = build_rows(&sc, Some(&s2));
+    assert!(!rows[pi].on && !covered(&rows, pi));
+}
 
 #[test]
 fn theme_choice() {

@@ -1,14 +1,17 @@
 //! Shared controls, all painted by hand so both themes look the same: glass panels, buttons, check boxes,
 //! switches, segmented choices, steppers, chips, banners, rows, disk cards and the side menu.
 //! Every clickable control can be reached with Tab, pressed with Space or Enter and shows a focus ring.
+use super::theme::sz;
 use super::theme::{font, icons, semi, Theme, Tone};
 use eframe::egui::{
-    self, pos2, text::LayoutJob, vec2, Align2, Color32, CursorIcon, FontId, Galley, Margin, Pos2, Rect, Response, Rounding, Sense, Shape, Stroke, Ui,
+    self, pos2, text::LayoutJob, vec2, Align2, Color32, CursorIcon, FontId, Galley, Margin, Pos2, Rect, Response, Rounding, Sense, Shape, Stroke, Ui, WidgetInfo,
+    WidgetType,
 };
 use std::sync::Arc;
 
 // ---- Icons (Segoe Fluent Icons / Segoe MDL2 Assets) ---------------------------------
 pub const I_HOME: char = '\u{E80F}';
+pub const I_BACK: char = '\u{E72B}';
 pub const I_LIST: char = '\u{E8FD}';
 pub const I_DISK: char = '\u{EDA2}';
 pub const I_CLOCK: char = '\u{E823}';
@@ -103,9 +106,15 @@ fn hover_anim(ui: &Ui, resp: &Response) -> f32 {
 pub fn text(ui: &mut Ui, s: &str, f: FontId, c: Color32) {
     ui.label(egui::RichText::new(s).font(f).color(c));
 }
+/// An icon that is only a picture: painted, not a label, so the screen reader does not read it.
+pub fn glyph(ui: &mut Ui, c: char, f: FontId, color: Color32) {
+    let g = ui.painter().layout_no_wrap(c.to_string(), f, color);
+    let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+    ui.painter().galley(r.min, g, color);
+}
 /// A wrapped paragraph.
 pub fn para(ui: &mut Ui, s: &str, c: Color32) {
-    ui.add(egui::Label::new(egui::RichText::new(s).font(font(14.0)).color(c)).wrap());
+    ui.add(egui::Label::new(egui::RichText::new(s).font(font(sz::BODY)).color(c)).wrap());
 }
 
 // ---- Glass ----------------------------------------------------------------------------
@@ -162,7 +171,7 @@ pub fn card<R>(ui: &mut Ui, th: &Theme, margin: f32, add: impl FnOnce(&mut Ui) -
     egui::Frame::none()
         .fill(th.card)
         .stroke(Stroke::new(1.0_f32, th.gs))
-        .rounding(Rounding::same(12.0))
+        .rounding(Rounding::same(sz::R_CARD))
         .inner_margin(Margin::same(margin))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -197,12 +206,14 @@ pub fn button_h(ui: &mut Ui, th: &Theme, kind: Kind, icon: Option<char>, label: 
         Kind::Secondary => th.t,
     }
     .gamma_multiply(fade);
-    let g = galley(ui, label, semi(14.0), fg);
-    let ig = icon.map(|c| galley(ui, &c.to_string(), icons(16.0), fg));
+    let g = galley(ui, label, semi(sz::BODY), fg);
+    let ig = icon.map(|c| galley(ui, &c.to_string(), icons(sz::ICON), fg));
     let pad = if kind == Kind::Link { 4.0 } else if h < 36.0 { 12.0 } else { 16.0 };
     let iw = ig.as_ref().map(|g| g.size().x + 8.0).unwrap_or(0.0);
     let size = vec2(pad * 2.0 + iw + g.size().x, h);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let typ = if kind == Kind::Link { WidgetType::Link } else { WidgetType::Button };
+    resp.widget_info(|| WidgetInfo::labeled(typ, enabled, label));
     if ui.is_rect_visible(rect) {
         let hov = hover_anim(ui, &resp);
         let press = if resp.is_pointer_button_down_on() { 0.08 } else { 0.0 };
@@ -231,20 +242,22 @@ pub fn button_h(ui: &mut Ui, th: &Theme, kind: Kind, icon: Option<char>, label: 
             p.line_segment([pos2(x, ty + g.size().y - 1.0), pos2(x + g.size().x, ty + g.size().y - 1.0)], Stroke::new(1.0_f32, fg));
         }
         p.galley(pos2(x, ty), g, fg);
-        focus_ring(ui, th, &resp, rect, 8.0);
+        focus_ring(ui, th, &resp, rect, sz::R_CONTROL);
     }
     hand(ui, &resp);
     resp
 }
 
-/// A square icon-only button (used by steppers and the toast).
-pub fn icon_button(ui: &mut Ui, th: &Theme, icon: char, size: f32, enabled: bool) -> Response {
+/// A square icon-only button (used by steppers). `label` is its name for screen readers and its tooltip.
+pub fn icon_button(ui: &mut Ui, th: &Theme, icon: char, label: &str, size: f32, enabled: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    let resp = resp.on_hover_text(label);
     let fade = if enabled && ui.is_enabled() { 1.0 } else { 0.42 };
     let hov = hover_anim(ui, &resp);
-    ui.painter().rect_filled(rect.shrink(1.0), Rounding::same(7.0), Color32::TRANSPARENT.lerp_to_gamma(th.ctlh, hov));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, icons(14.0), th.t.gamma_multiply(fade));
-    focus_ring(ui, th, &resp, rect, 7.0);
+    ui.painter().rect_filled(rect.shrink(1.0), Rounding::same(sz::R_INNER), Color32::TRANSPARENT.lerp_to_gamma(th.ctlh, hov));
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, icons(sz::ICON_SM), th.t.gamma_multiply(fade));
+    focus_ring(ui, th, &resp, rect, sz::R_INNER);
     hand(ui, &resp);
     resp
 }
@@ -269,7 +282,7 @@ impl From<bool> for Tri {
 /// Paints a check box in `rect` (20×20).
 pub fn paint_check(ui: &Ui, th: &Theme, rect: Rect, state: Tri, hovered: bool, fade: f32) {
     let p = ui.painter();
-    let r = Rounding::same(5.0);
+    let r = Rounding::same(sz::R_CHECK);
     match state {
         Tri::Off => {
             p.rect_stroke(rect.shrink(0.75), r, Stroke::new(1.5_f32, if hovered { th.t } else { th.t2 }.gamma_multiply(fade)));
@@ -288,22 +301,27 @@ pub fn paint_check(ui: &Ui, th: &Theme, rect: Rect, state: Tri, hovered: bool, f
     }
 }
 
-/// A check box on its own (for "all in this group").
-pub fn checkbox(ui: &mut Ui, th: &Theme, state: Tri, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), if enabled { Sense::click() } else { Sense::hover() });
+/// A check box on its own (for "all in this group"). The box is 20×20, the area that takes the click 24×24.
+pub fn checkbox(ui: &mut Ui, th: &Theme, label: &str, state: Tri, enabled: bool) -> Response {
+    let (hit, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, state == Tri::On, label));
+    let rect = Rect::from_center_size(hit.center(), vec2(20.0, 20.0));
     let fade = if enabled && ui.is_enabled() { 1.0 } else { 0.4 };
     paint_check(ui, th, rect, state, resp.hovered(), fade);
-    focus_ring(ui, th, &resp, rect, 5.0);
+    focus_ring(ui, th, &resp, rect, sz::R_CHECK);
     hand(ui, &resp);
     resp
 }
 
-pub fn switch(ui: &mut Ui, th: &Theme, on: bool, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 20.0), if enabled { Sense::click() } else { Sense::hover() });
+/// An on/off switch. The track is 40×20, the area that takes the click 44×28.
+pub fn switch(ui: &mut Ui, th: &Theme, label: &str, on: bool, enabled: bool) -> Response {
+    let (hit, resp) = ui.allocate_exact_size(vec2(44.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, label));
+    let rect = Rect::from_center_size(hit.center(), vec2(40.0, 20.0));
     let fade = if enabled && ui.is_enabled() { 1.0 } else { 0.42 };
     let t = ui.ctx().animate_bool_with_time(resp.id.with("sw"), on, 0.15);
     let p = ui.painter();
-    let r = Rounding::same(10.0);
+    let r = Rounding::same(sz::R_SWITCH);
     if on {
         p.rect_filled(rect, r, th.acc.gamma_multiply(fade));
     } else {
@@ -311,7 +329,7 @@ pub fn switch(ui: &mut Ui, th: &Theme, on: bool, enabled: bool) -> Response {
     }
     let x = rect.left() + 10.0 + t * 20.0;
     p.circle_filled(pos2(x, rect.center().y), 5.5, mix(th.t2, th.onacc, t).gamma_multiply(fade));
-    focus_ring(ui, th, &resp, rect, 10.0);
+    focus_ring(ui, th, &resp, rect, sz::R_SWITCH);
     hand(ui, &resp);
     resp
 }
@@ -319,24 +337,25 @@ pub fn switch(ui: &mut Ui, th: &Theme, on: bool, enabled: bool) -> Response {
 /// Options side by side, the chosen one filled. Returns the index clicked.
 pub fn segmented(ui: &mut Ui, th: &Theme, options: &[String], chosen: usize) -> Option<usize> {
     let gs: Vec<Arc<Galley>> =
-        options.iter().enumerate().map(|(i, o)| galley(ui, o, if i == chosen { semi(14.0) } else { font(14.0) }, if i == chosen { th.onacc } else { th.t })).collect();
+        options.iter().enumerate().map(|(i, o)| galley(ui, o, if i == chosen { semi(sz::BODY) } else { font(sz::BODY) }, if i == chosen { th.onacc } else { th.t })).collect();
     let w: f32 = gs.iter().map(|g| g.size().x + 24.0).sum::<f32>() + 4.0;
     // The segments take their ids from this control's own: two controls may offer the same word
     // ("As in Windows" for the theme and for the language).
     let (rect, base) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
-    ui.painter().rect(rect, Rounding::same(9.0), th.ctl, Stroke::new(1.0_f32, th.ctls));
+    ui.painter().rect(rect, Rounding::same(sz::R_GROUP), th.ctl, Stroke::new(1.0_f32, th.ctls));
     let mut x = rect.left() + 2.0;
     let mut out = None;
     for (i, g) in gs.into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(g.size().x + 24.0, 32.0));
         let resp = ui.interact(r, base.id.with(("seg", i)), Sense::click());
+        resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, i == chosen, &options[i]));
         if i == chosen {
-            ui.painter().rect_filled(r, Rounding::same(7.0), th.acc);
+            ui.painter().rect_filled(r, Rounding::same(sz::R_INNER), th.acc);
         } else if resp.hovered() {
-            ui.painter().rect_filled(r, Rounding::same(7.0), th.ctlh);
+            ui.painter().rect_filled(r, Rounding::same(sz::R_INNER), th.ctlh);
         }
         ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0), g, th.t);
-        focus_ring(ui, th, &resp, r, 7.0);
+        focus_ring(ui, th, &resp, r, sz::R_INNER);
         hand(ui, &resp);
         if resp.clicked() {
             out = Some(i);
@@ -346,21 +365,22 @@ pub fn segmented(ui: &mut Ui, th: &Theme, options: &[String], chosen: usize) -> 
     out
 }
 
-/// [−] value [+]. Returns −1, 0 or +1.
-pub fn stepper(ui: &mut Ui, th: &Theme, value: &str, enabled: bool) -> i32 {
+/// [−] value [+]. Returns −1, 0 or +1. `what` names the setting for the screen reader.
+pub fn stepper(ui: &mut Ui, th: &Theme, what: &str, value: &str, enabled: bool) -> i32 {
+    let (less, more) = (crate::tr!("ui.step.less", what, value), crate::tr!("ui.step.more", what, value));
     let fade = if enabled && ui.is_enabled() { 1.0 } else { 0.42 };
-    let g = galley(ui, value, semi(14.0), th.t.gamma_multiply(fade));
+    let g = galley(ui, value, semi(sz::BODY), th.t.gamma_multiply(fade));
     let w = 34.0 * 2.0 + g.size().x.max(48.0) + 20.0;
     let (rect, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
-    ui.painter().rect(rect, Rounding::same(8.0), th.ctl.gamma_multiply(fade), Stroke::new(1.0_f32, th.ctls.gamma_multiply(fade)));
+    ui.painter().rect(rect, Rounding::same(sz::R_CONTROL), th.ctl.gamma_multiply(fade), Stroke::new(1.0_f32, th.ctls.gamma_multiply(fade)));
     ui.painter().galley(pos2(rect.center().x - g.size().x / 2.0, rect.center().y - g.size().y / 2.0), g, th.t);
     let mut d = 0;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(1.0)).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    if icon_button(&mut child, th, I_MINUS, 34.0, enabled).clicked() {
+    if icon_button(&mut child, th, I_MINUS, &less, 34.0, enabled).clicked() {
         d = -1;
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(1.0)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    if icon_button(&mut child, th, I_ADD, 34.0, enabled).clicked() {
+    if icon_button(&mut child, th, I_ADD, &more, 34.0, enabled).clicked() {
         d = 1;
     }
     d
@@ -380,7 +400,7 @@ pub fn chip_i(icon: char, text: impl Into<String>, tone: Tone) -> Chip {
     Chip { icon: Some(icon), text: text.into(), tone }
 }
 pub fn chip_width(ui: &Ui, c: &Chip) -> f32 {
-    galley(ui, &c.text, font(12.0), Color32::WHITE).size().x + 16.0 + if c.icon.is_some() { 16.0 } else { 0.0 }
+    galley(ui, &c.text, font(sz::SMALL), Color32::WHITE).size().x + 16.0 + if c.icon.is_some() { 16.0 } else { 0.0 }
 }
 /// Paints a chip whose top-left corner is `at`; returns its width.
 pub fn paint_chip(ui: &Ui, th: &Theme, c: &Chip, at: Pos2) -> f32 {
@@ -389,26 +409,26 @@ pub fn paint_chip(ui: &Ui, th: &Theme, c: &Chip, at: Pos2) -> f32 {
     let r = Rect::from_min_size(at, vec2(w, 22.0));
     let p = ui.painter();
     if c.tone == Tone::Neutral {
-        p.rect(r, Rounding::same(11.0), th.ctl, Stroke::new(1.0_f32, th.gs));
+        p.rect(r, Rounding::same(sz::R_CHIP), th.ctl, Stroke::new(1.0_f32, th.gs));
     } else {
-        p.rect_filled(r, Rounding::same(11.0), bg);
+        p.rect_filled(r, Rounding::same(sz::R_CHIP), bg);
     }
     let mut x = r.left() + 8.0;
     if let Some(i) = c.icon {
-        p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, i, icons(12.0), fg);
+        p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, i, icons(sz::ICON_XS), fg);
         x += 16.0;
     }
-    p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &c.text, font(12.0), fg);
+    p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &c.text, font(sz::SMALL), fg);
     w
 }
 /// A coloured note: what happened, what it means, what to do.
 pub fn banner(ui: &mut Ui, th: &Theme, tone: Tone, text_s: &str) {
     let (fg, bg) = th.tone(tone);
-    egui::Frame::none().fill(bg).rounding(Rounding::same(12.0)).inner_margin(Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
+    egui::Frame::none().fill(bg).rounding(Rounding::same(sz::R_CARD)).inner_margin(Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            text(ui, &tone_icon(tone).to_string(), icons(16.0), fg);
+            glyph(ui, tone_icon(tone), icons(sz::ICON), fg);
             para(ui, text_s, th.t);
         });
     });
@@ -474,7 +494,7 @@ pub fn badge(ui: &mut Ui, th: &Theme, tone: Tone, icon: Option<char>) {
     ui.painter().circle_filled(rect.center(), 28.0, bg);
     match icon {
         Some(i) => {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, i, icons(26.0), if tone == Tone::Neutral { th.t2 } else { fg });
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, i, icons(sz::ICON_BADGE), if tone == Tone::Neutral { th.t2 } else { fg });
         }
         None => {
             spinner_at(ui, rect.shrink(14.0), fg);
@@ -491,7 +511,7 @@ pub fn paint_status(ui: &Ui, th: &Theme, tone: Tone, c: Pos2) {
     let (fg, bg) = th.tone(tone);
     let (fg, bg) = if tone == Tone::Neutral { (th.t2, th.ctl) } else { (fg, bg) };
     ui.painter().circle_filled(c, 11.0, bg);
-    ui.painter().text(c, Align2::CENTER_CENTER, tone_icon(tone), icons(11.0), fg);
+    ui.painter().text(c, Align2::CENTER_CENTER, tone_icon(tone), icons(sz::ICON_DOT), fg);
 }
 
 // ---- Rows -------------------------------------------------------------------------------
@@ -529,23 +549,30 @@ pub fn row(ui: &mut Ui, th: &Theme, r: Row) -> Response {
         Lead::None => 0.0,
         _ => 32.0,
     };
-    let right_g = (!r.right.is_empty()).then(|| galley(ui, &r.right, font(14.0), th.t2));
+    let right_g = (!r.right.is_empty()).then(|| galley(ui, &r.right, font(sz::BODY), th.t2));
     let chips_w: f32 = r.chips.iter().map(|c| chip_width(ui, c) + 6.0).sum();
     let chev_w = if r.chevron.is_some() { 24.0 } else { 0.0 };
     let right_w = right_g.as_ref().map(|g| g.size().x + 12.0).unwrap_or(0.0) + chips_w + chev_w;
     let text_w = (w - 24.0 - lead_w - right_w).max(60.0);
-    let tf = if r.semi { semi(14.0) } else { font(14.0) };
+    let tf = if r.semi { semi(sz::BODY) } else { font(sz::BODY) };
     let tg = if r.wrap { galley_wrap(ui, r.title, tf, th.t.gamma_multiply(fade), text_w) } else { galley_cut(ui, r.title, tf, th.t.gamma_multiply(fade), text_w) };
     let sg = (!r.sub.is_empty()).then(|| {
         if r.wrap {
-            galley_wrap(ui, r.sub, font(14.0), th.t2.gamma_multiply(fade), text_w)
+            galley_wrap(ui, r.sub, font(sz::BODY), th.t2.gamma_multiply(fade), text_w)
         } else {
-            galley_cut(ui, r.sub, font(14.0), th.t2.gamma_multiply(fade), text_w)
+            galley_cut(ui, r.sub, font(sz::BODY), th.t2.gamma_multiply(fade), text_w)
         }
     });
     let h = (16.0 + tg.size().y + sg.as_ref().map(|g| g.size().y).unwrap_or(0.0)).max(40.0);
     let sense = if r.clickable && r.enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    if r.clickable {
+        let name = if r.sub.is_empty() { r.title.to_string() } else { format!("{}, {}", r.title, r.sub) };
+        match &r.lead {
+            Lead::Check(st) => resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, r.enabled, *st == Tri::On, &name)),
+            _ => resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled, &name)),
+        }
+    }
     if !ui.is_rect_visible(rect) {
         return resp;
     }
@@ -555,7 +582,7 @@ pub fn row(ui: &mut Ui, th: &Theme, r: Row) -> Response {
         p.line_segment([pos2(rect.left() + 12.0, rect.top()), pos2(rect.right() - 12.0, rect.top())], Stroke::new(1.0_f32, th.gs));
     }
     if hov > 0.0 {
-        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), Rounding::same(8.0), Color32::TRANSPARENT.lerp_to_gamma(th.cardh, hov));
+        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), Rounding::same(sz::R_CONTROL), Color32::TRANSPARENT.lerp_to_gamma(th.cardh, hov));
     }
     let mut x = rect.left() + 12.0;
     let top_line = rect.top() + 8.0 + tg.size().y / 2.0;
@@ -565,7 +592,7 @@ pub fn row(ui: &mut Ui, th: &Theme, r: Row) -> Response {
             paint_check(ui, th, Rect::from_center_size(pos2(x + 10.0, top_line), vec2(20.0, 20.0)), st, resp.hovered(), fade);
         }
         Lead::Icon(i) => {
-            p.text(pos2(x + 10.0, top_line), Align2::CENTER_CENTER, i, icons(18.0), th.t2.gamma_multiply(fade));
+            p.text(pos2(x + 10.0, top_line), Align2::CENTER_CENTER, i, icons(sz::ICON_ROW), th.t2.gamma_multiply(fade));
         }
     }
     x += lead_w;
@@ -577,7 +604,7 @@ pub fn row(ui: &mut Ui, th: &Theme, r: Row) -> Response {
     }
     let mut rx = rect.right() - 12.0;
     if let Some(open) = r.chevron {
-        p.text(pos2(rx - 6.0, top_line), Align2::CENTER_CENTER, if open { I_DOWN } else { I_RIGHT }, icons(12.0), th.t2);
+        p.text(pos2(rx - 6.0, top_line), Align2::CENTER_CENTER, if open { I_DOWN } else { I_RIGHT }, icons(sz::ICON_XS), th.t2);
         rx -= chev_w;
     }
     if let Some(g) = right_g {
@@ -591,7 +618,7 @@ pub fn row(ui: &mut Ui, th: &Theme, r: Row) -> Response {
         paint_chip(ui, th, c, pos2(rx, top_line - 11.0));
         rx -= 6.0;
     }
-    focus_ring(ui, th, &resp, rect.shrink(2.0), 8.0);
+    focus_ring(ui, th, &resp, rect.shrink(2.0), sz::R_CONTROL);
     hand(ui, &resp);
     resp
 }
@@ -607,7 +634,7 @@ pub fn setting_row(ui: &mut Ui, th: &Theme, icon: char, title: &str, sub: &str, 
         ui.horizontal(|ui| {
             ui.set_min_height(h);
             ui.spacing_mut().item_spacing.x = 14.0;
-            text(ui, &icon.to_string(), icons(20.0), th.t2);
+            glyph(ui, icon, icons(sz::ICON_LG), th.t2);
             let right = ui.available_width();
             ui.allocate_ui_with_layout(vec2(right, h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -615,9 +642,9 @@ pub fn setting_row(ui: &mut Ui, th: &Theme, icon: char, title: &str, sub: &str, 
                 text_h = ui
                     .with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add(egui::Label::new(egui::RichText::new(title).font(semi(14.0)).color(th.t)).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(title).font(semi(sz::BODY)).color(th.t)).wrap());
                         if !sub.is_empty() {
-                            ui.add(egui::Label::new(egui::RichText::new(sub).font(font(14.0)).color(th.t2)).wrap());
+                            ui.add(egui::Label::new(egui::RichText::new(sub).font(font(sz::BODY)).color(th.t2)).wrap());
                         }
                     })
                     .response
@@ -636,53 +663,23 @@ pub fn setting_row(ui: &mut Ui, th: &Theme, icon: char, title: &str, sub: &str, 
 // ---- Side menu, tiles, disk cards --------------------------------------------------------
 pub fn nav_item(ui: &mut Ui, th: &Theme, icon: char, label: &str, selected: bool, mark: Option<Tone>, busy: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
     let hov = hover_anim(ui, &resp);
     let p = ui.painter();
     if selected || hov > 0.0 {
-        p.rect_filled(rect, Rounding::same(8.0), if selected { th.navsel } else { Color32::TRANSPARENT.lerp_to_gamma(th.navsel, hov) });
+        p.rect_filled(rect, Rounding::same(sz::R_CONTROL), if selected { th.navsel } else { Color32::TRANSPARENT.lerp_to_gamma(th.navsel, hov) });
     }
     if selected {
         p.rect_filled(Rect::from_min_size(pos2(rect.left(), rect.top() + 12.0), vec2(3.0, 16.0)), Rounding::same(1.5), th.acc);
     }
-    p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, icon, icons(16.0), th.t);
-    p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, label, if selected { semi(14.0) } else { font(14.0) }, th.t);
+    p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, icon, icons(sz::ICON), th.t);
+    p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, label, if selected { semi(sz::BODY) } else { font(sz::BODY) }, th.t);
     if busy {
         spinner_at(ui, Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), vec2(14.0, 14.0)), th.acc);
     } else if let Some(t) = mark {
         p.circle_filled(pos2(rect.right() - 18.0, rect.center().y), 4.0, th.tone(t).0);
     }
-    focus_ring(ui, th, &resp, rect, 8.0);
-    hand(ui, &resp);
-    resp
-}
-
-pub struct Tile<'a> {
-    pub icon: char,
-    pub caption: &'a str,
-    pub value: &'a str,
-    pub sub: &'a str,
-    pub sub_tone: Tone,
-}
-pub fn tile(ui: &mut Ui, th: &Theme, t: &Tile, w: f32) -> Response {
-    let iw = w - 32.0;
-    let vg = galley_cut(ui, t.value, semi(16.0), th.t, iw);
-    let sc = if t.sub_tone == Tone::Neutral { th.t2 } else { th.tone(t.sub_tone).0 };
-    let sg = galley_wrap(ui, t.sub, font(14.0), sc, iw);
-    let h = 14.0 + 22.0 + 8.0 + 16.0 + vg.size().y + sg.size().y + 14.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    let hov = hover_anim(ui, &resp);
-    let p = ui.painter();
-    p.rect(rect, Rounding::same(12.0), mix(th.card, th.cardh, hov), Stroke::new(1.0_f32, th.gs));
-    let x = rect.left() + 16.0;
-    let mut y = rect.top() + 14.0;
-    p.text(pos2(x, y), Align2::LEFT_TOP, t.icon, icons(20.0), th.acct);
-    y += 30.0;
-    p.text(pos2(x, y), Align2::LEFT_TOP, t.caption, font(12.0), th.t2);
-    y += 16.0;
-    p.galley(pos2(x, y), vg.clone(), th.t);
-    y += vg.size().y;
-    p.galley(pos2(x, y), sg, sc);
-    focus_ring(ui, th, &resp, rect, 12.0);
+    focus_ring(ui, th, &resp, rect, sz::R_CONTROL);
     hand(ui, &resp);
     resp
 }
@@ -708,7 +705,7 @@ fn disk_card_layout(ui: &Ui, c: &DiskCard, w: f32) -> (f32, Vec<(usize, Pos2)>) 
         x += cw + 6.0;
     }
     let chips_h = if c.chips.is_empty() { 0.0 } else { y + 22.0 };
-    let note_h = c.note.as_ref().map(|(n, _)| 8.0 + galley_wrap(ui, n, font(14.0), Color32::WHITE, w - 50.0).size().y.max(20.0)).unwrap_or(0.0);
+    let note_h = c.note.as_ref().map(|(n, _)| 8.0 + galley_wrap(ui, n, font(sz::BODY), Color32::WHITE, w - 50.0).size().y.max(20.0)).unwrap_or(0.0);
     (14.0 + 40.0 + 10.0 + 4.0 + 12.0 + chips_h + note_h + 14.0, pos)
 }
 pub fn disk_card_height(ui: &Ui, c: &DiskCard, w: f32) -> f32 {
@@ -717,17 +714,18 @@ pub fn disk_card_height(ui: &Ui, c: &DiskCard, w: f32) -> f32 {
 pub fn disk_card(ui: &mut Ui, th: &Theme, c: &DiskCard, w: f32, h: f32, selected: bool, enabled: bool) -> Response {
     let (_, chip_pos) = disk_card_layout(ui, c, w);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, format!("{}, {}", c.title, c.sub)));
     let fade = if enabled { 1.0 } else { 0.55 };
     let hov = hover_anim(ui, &resp);
     let p = ui.painter();
     let bg = if selected { th.selbg } else { mix(th.card, th.cardh, hov) };
-    p.rect(rect, Rounding::same(12.0), bg, Stroke::new(if selected { 2.0_f32 } else { 1.0 }, if selected { th.acc } else { th.gs }));
+    p.rect(rect, Rounding::same(sz::R_CARD), bg, Stroke::new(if selected { 2.0_f32 } else { 1.0 }, if selected { th.acc } else { th.gs }));
     let x = rect.left() + 16.0;
     let mut y = rect.top() + 14.0;
-    p.text(pos2(x, y + 2.0), Align2::LEFT_TOP, I_DISK, icons(20.0), th.t2.gamma_multiply(fade));
+    p.text(pos2(x, y + 2.0), Align2::LEFT_TOP, I_DISK, icons(sz::ICON_LG), th.t2.gamma_multiply(fade));
     let tw = w - 32.0 - 34.0 - 28.0;
-    p.galley(pos2(x + 34.0, y), galley_cut(ui, &c.title, semi(14.0), th.t.gamma_multiply(fade), tw), th.t);
-    p.galley(pos2(x + 34.0, y + 20.0), galley_cut(ui, &c.sub, font(14.0), th.t2.gamma_multiply(fade), tw), th.t2);
+    p.galley(pos2(x + 34.0, y), galley_cut(ui, &c.title, semi(sz::BODY), th.t.gamma_multiply(fade), tw), th.t);
+    p.galley(pos2(x + 34.0, y + 20.0), galley_cut(ui, &c.sub, font(sz::BODY), th.t2.gamma_multiply(fade), tw), th.t2);
     // radio
     let rc = pos2(rect.right() - 26.0, y + 10.0);
     if selected {
@@ -751,10 +749,10 @@ pub fn disk_card(ui: &mut Ui, th: &Theme, c: &DiskCard, w: f32, h: f32, selected
     if let Some((note, tone)) = &c.note {
         let col = if *tone == Tone::Neutral { th.t2 } else { th.tone(*tone).0 };
         let ny = last + 8.0;
-        p.text(pos2(x, ny + 10.0), Align2::LEFT_CENTER, tone_icon(*tone), icons(12.0), col);
-        p.galley(pos2(x + 18.0, ny), galley_wrap(ui, note, font(14.0), col, w - 50.0), col);
+        p.text(pos2(x, ny + 10.0), Align2::LEFT_CENTER, tone_icon(*tone), icons(sz::ICON_XS), col);
+        p.galley(pos2(x + 18.0, ny), galley_wrap(ui, note, font(sz::BODY), col, w - 50.0), col);
     }
-    focus_ring(ui, th, &resp, rect, 12.0);
+    focus_ring(ui, th, &resp, rect, sz::R_CARD);
     hand(ui, &resp);
     resp
 }

@@ -1,13 +1,12 @@
-//! Settings: theme, language, the notification, how long old versions are kept, and "About".
-//! These are saved at once; they never touch Task Scheduler.
+//! Settings: theme, language, transparency, the notification and "About". These are saved at once;
+//! they never touch Task Scheduler. What, where and when are on Home, with the kit's other settings.
+use super::super::theme::sz;
 use super::super::theme::{font, mono, semi};
 use super::super::widgets::{self, Kind};
-use super::super::{plural, App};
+use super::super::App;
 use crate::settings::{app_dir, settings_path};
 use crate::{lang, tr};
 use eframe::egui;
-
-const DAYS: [u32; 7] = [7, 14, 30, 60, 90, 180, 365];
 
 impl App {
     pub(in super::super) fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -30,7 +29,7 @@ impl App {
         }
         let langs = ["auto", "ru", "en"];
         let mut lang_pick = None;
-        widgets::setting_row(ui, &th, widgets::I_GLOBE, &tr!("ui.set.lang"), &tr!("ui.set.lang.s"), |ui| {
+        widgets::setting_row(ui, &th, widgets::I_GLOBE, &tr!("ui.set.lang"), "", |ui| {
             let opts = [tr!("ui.set.auto"), "Русский".to_string(), "English".to_string()];
             let cur = langs.iter().position(|t| *t == self.lang_pref).unwrap_or(0);
             lang_pick = widgets::segmented(ui, &th, &opts, cur);
@@ -48,7 +47,7 @@ impl App {
             };
             let mut flip = false;
             widgets::setting_row(ui, &th, widgets::I_COLOR, &tr!("ui.set.glass"), &sub, |ui| {
-                flip = widgets::switch(ui, &th, want && can, can).clicked();
+                flip = widgets::switch(ui, &th, &tr!("ui.set.glass"), want && can, can).clicked();
             });
             if flip {
                 self.save_pref(|s| s.glass = !want);
@@ -63,25 +62,14 @@ impl App {
         }
 
         if let Some(s) = &self.settings {
-            let (notify, days) = (s.notify, s.keep_versions_days);
+            let notify = s.notify;
             super::section(ui, &th, &tr!("ui.set.update"));
             let mut flip = false;
             widgets::setting_row(ui, &th, widgets::I_BELL, &tr!("ui.set.notify"), &tr!("ui.set.notify.s"), |ui| {
-                flip = widgets::switch(ui, &th, notify, true).clicked();
+                flip = widgets::switch(ui, &th, &tr!("ui.set.notify"), notify, true).clicked();
             });
             if flip {
                 self.save_pref(|s| s.notify = !notify);
-            }
-            let mut step = 0;
-            widgets::setting_row(ui, &th, widgets::I_HISTORY, &tr!("ui.set.days"), &tr!("ui.set.days.s"), |ui| {
-                step = widgets::stepper(ui, &th, &plural(days as usize, "ui.pl.day"), true);
-            });
-            if step != 0 {
-                // The nearest value up or down in the list (a hand-written number in between also works).
-                let i = DAYS.iter().position(|d| *d >= days).unwrap_or(DAYS.len() - 1) as i32;
-                let j = if step < 0 { i - 1 } else if DAYS[i as usize] == days { i + 1 } else { i };
-                let v = DAYS[j.clamp(0, DAYS.len() as i32 - 1) as usize];
-                self.save_pref(|s| s.keep_versions_days = v);
             }
         }
 
@@ -91,11 +79,11 @@ impl App {
         widgets::card(ui, &th, 16.0, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
-                widgets::text(ui, &format!("Reinstall Kit {}", env!("CARGO_PKG_VERSION")), semi(14.0), th.t);
-                widgets::text(ui, &tr!("ui.set.about.s"), font(14.0), th.t2);
+                widgets::text(ui, &format!("Reinstall Kit {}", env!("CARGO_PKG_VERSION")), semi(sz::BODY), th.t);
+                widgets::text(ui, &tr!("ui.set.about.s"), font(sz::BODY), th.t2);
             });
             widgets::para(ui, &tr!("ui.set.file"), th.t2);
-            ui.add(egui::Label::new(egui::RichText::new(settings_path().display().to_string()).font(mono(13.0)).color(th.t)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(settings_path().display().to_string()).font(mono(sz::MONO)).color(th.t)).wrap());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 open = widgets::small_button(ui, &th, Kind::Secondary, Some(widgets::I_FOLDER), &tr!("ui.openfolder"), true).clicked();

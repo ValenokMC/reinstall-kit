@@ -1,5 +1,6 @@
-//! The window. A side menu (Home · What · Where · When · Restore · Settings), the first-run wizard
-//! (Where → What → When) and the kit mode, where only "Restore on this computer" is left.
+//! The window. A side menu (Home · Restore · Settings), the first-run wizard (Where → What → When)
+//! and the kit mode, where only "Restore on this computer" is left. What / Where / When are cards on
+//! Home; "Change" opens their pages, which lead back to Home.
 //! Nothing here touches the disks on the window's own thread: the places for copies are looked up in the
 //! background and kept in `places`, and saving checks the disks in the background before it asks anything.
 mod modal;
@@ -9,6 +10,7 @@ mod tests;
 mod theme;
 mod widgets;
 
+use self::theme::sz;
 use crate::disk::{self, Place};
 use crate::out::{Msg, Out};
 use crate::scan::{self, ScanResult};
@@ -36,6 +38,12 @@ enum Page {
     When,
     Restore,
     Settings,
+}
+impl Page {
+    /// The pages that "Change" on a Home card opens: they belong to Home.
+    fn of_home(self) -> bool {
+        matches!(self, Page::What | Page::Where | Page::When)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -100,19 +108,44 @@ struct Row {
     partial: bool,
     secret: bool,
     gone: bool,
+    /// The personal folder (item id) this project lies in: while that folder is ticked, the project is
+    /// saved with it, so it is neither shown nor saved on its own.
+    inside: Option<String>,
+    /// How many projects the row stands for (a folder of several is one row).
+    projects: usize,
+}
+
+/// True if row `i` lies inside a personal folder that is ticked, and so is covered by it.
+fn covered(rows: &[Row], i: usize) -> bool {
+    let Some(pid) = &rows[i].inside else { return false };
+    rows.iter().any(|r| r.on && r.item.as_ref().map(|it| it.id.eq_ignore_ascii_case(pid)).unwrap_or(false))
 }
 
 /// The settings being edited on What / Where / When (and in the wizard), saved together.
 struct Draft {
     rows: Vec<Row>,
     ready: bool,
-    projects_inside: usize,
     dest1: String,
     dest2: String,
     show2: bool,
     secrets_enc: bool,
     minutes: u32,
     schedule: bool,
+    /// How long old versions of files are kept, days.
+    days: u32,
+    /// What the draft was when it was made, and its rows when they were filled: a change undone is no change.
+    clean: (String, String),
+}
+impl Draft {
+    fn fields(&self) -> String {
+        format!("{}|{}|{}|{}|{}|{}", self.dest1.trim(), self.dest2.trim(), self.secrets_enc, self.minutes, self.schedule, self.days)
+    }
+    fn ticks(&self) -> String {
+        self.rows.iter().map(|r| if r.on { '1' } else { '0' }).collect()
+    }
+    fn unchanged(&self) -> bool {
+        self.fields() == self.clean.0 && (!self.ready || self.ticks() == self.clean.1)
+    }
 }
 
 enum Modal {
@@ -331,22 +364,7 @@ fn when(t: SystemTime) -> String {
 
 /// Russian or English plural from "один|два|пять".
 fn plural(n: usize, key: &str) -> String {
-    let forms: Vec<String> = lang::t(key).split('|').map(|s| s.to_string()).collect();
-    let i = if lang::t("ui.lang") == "ru" {
-        let (m, h) = (n % 10, n % 100);
-        if m == 1 && h != 11 {
-            0
-        } else if (2..=4).contains(&m) && !(12..=14).contains(&h) {
-            1
-        } else {
-            2
-        }
-    } else if n == 1 {
-        0
-    } else {
-        1
-    };
-    format!("{} {}", n, forms.get(i).or(forms.last()).cloned().unwrap_or_default())
+    lang::plural(n, key)
 }
 
 fn cap(s: &str) -> String {
@@ -386,11 +404,14 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
     for f in &scan.items {
         let saved = have.get(&f.item.id.to_lowercase());
         let item = saved.cloned().unwrap_or_else(|| f.item.clone());
+        let inside = Some(f.inside.clone()).filter(|s| !s.is_empty());
+        // A project inside a personal folder that was ticked had no state of its own: it gets the default.
+        let parent_on = inside.as_ref().map(|p| have.contains_key(&p.to_lowercase())).unwrap_or(false);
         rows.push(Row {
             group: f.item.group.clone(),
             title: item_title(&item),
             sub: row_sub(&f.full, &item.files, f.count, false),
-            on: if first { f.def } else { saved.is_some() },
+            on: if first { f.def } else { saved.is_some() || (parent_on && f.def) },
             def: f.def,
             enabled: true,
             bytes: f.bytes,
@@ -399,6 +420,8 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
             gone: false,
             item: Some(item),
             inv_id: None,
+            inside,
+            projects: f.count.max(1),
         });
     }
     if let Some(s) = settings {
@@ -418,6 +441,8 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
                 gone,
                 item: Some(it.clone()),
                 inv_id: None,
+                inside: None,
+                projects: 1,
             });
         }
     }
@@ -440,6 +465,8 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
             partial: false,
             secret: false,
             gone: false,
+            inside: None,
+            projects: 1,
         });
     }
     rows
@@ -754,14 +781,18 @@ impl App {
         self.draft = Some(Draft {
             rows: vec![],
             ready: false,
-            projects_inside: 0,
             dest1: dests.first().cloned().unwrap_or_default(),
             dest2: dests.get(1).cloned().unwrap_or_default(),
             show2: dests.len() > 1,
             secrets_enc: s.secrets_only_encrypted,
             minutes: (h.min(23) * 60 + m.min(59)) / 30 * 30,
             schedule: s.schedule.enabled,
+            days: s.keep_versions_days,
+            clean: (String::new(), String::new()),
         });
+        if let Some(d) = &mut self.draft {
+            d.clean.0 = d.fields();
+        }
         if self.last_scan.is_some() {
             self.fill_rows();
         } else {
@@ -774,8 +805,10 @@ impl App {
             return;
         }
         d.rows = build_rows(scan, self.settings.as_ref());
-        d.projects_inside = scan.projects_inside;
         d.ready = true;
+        if !self.dirty {
+            d.clean.1 = d.ticks();
+        }
     }
     fn revert(&mut self) {
         self.draft = None;
@@ -817,6 +850,8 @@ impl App {
             gone: false,
             item: Some(item),
             inv_id: None,
+            inside: None,
+            projects: 1,
         });
         self.open.insert("custom".into());
     }
@@ -944,8 +979,9 @@ impl App {
         s.secrets_only_encrypted = d.secrets_enc;
         s.schedule.time = format!("{:02}:{:02}", d.minutes / 60, d.minutes % 60);
         s.schedule.enabled = d.schedule;
+        s.keep_versions_days = d.days;
         if d.ready {
-            s.items = d.rows.iter().filter(|r| r.on).filter_map(|r| r.item.clone()).map(|mut i| {
+            s.items = d.rows.iter().enumerate().filter(|(i, r)| r.on && !covered(&d.rows, *i)).filter_map(|(_, r)| r.item.clone()).map(|mut i| {
                 i.enabled = true;
                 i
             }).collect();
@@ -1028,8 +1064,23 @@ impl App {
     }
     fn go(&mut self, p: Page) {
         self.page = p;
-        if matches!(p, Page::What | Page::Where | Page::When) {
+        if p.of_home() {
             self.ensure_draft();
+        }
+    }
+    /// Puts the daily task back into Task Scheduler when it went missing or was switched off.
+    fn retask(&mut self) {
+        let Some(time) = self.settings.as_ref().map(|s| s.schedule.time.clone()) else { return };
+        if self.selftest_close || !self.env.scheduler {
+            return;
+        }
+        match sys::schedule_daily(&time) {
+            Ok(()) => {
+                self.places = None;
+                self.refresh_places();
+                self.toast(tr!("ui.v.retask.ok"));
+            }
+            Err(e) => self.error(tr!("ui.err.task.t"), tr!("sched.err", e)),
         }
     }
 
@@ -1069,13 +1120,12 @@ impl App {
         };
         let items = [
             (Page::Home, widgets::I_HOME, tr!("ui.nav.home"), mark, home_busy),
-            (Page::What, widgets::I_LIST, tr!("ui.nav.what"), None, false),
-            (Page::Where, widgets::I_DISK, tr!("ui.nav.where"), None, false),
-            (Page::When, widgets::I_CLOCK, tr!("ui.nav.when"), None, false),
             (Page::Restore, widgets::I_RESTORE, tr!("ui.nav.restore"), None, rst_busy),
         ];
         for (p, icon, label, mark, busy) in items {
-            if widgets::nav_item(ui, &th, icon, &label, self.page == p, mark, busy).clicked() {
+            // What / Where / When are pages of Home.
+            let on = self.page == p || (p == Page::Home && self.page.of_home());
+            if widgets::nav_item(ui, &th, icon, &label, on, mark, busy).clicked() {
                 self.go(p);
             }
         }
@@ -1096,8 +1146,11 @@ impl App {
             self.wizard_body(ui, step);
             return;
         }
-        if matches!(self.page, Page::What | Page::Where | Page::When) {
+        if self.page.of_home() {
             self.ensure_draft();
+            if widgets::button(ui, &self.th, Kind::Link, Some(widgets::I_BACK), &tr!("ui.nav.home"), true).clicked() {
+                self.go(Page::Home);
+            }
         }
         match self.page {
             Page::Home => self.home(ui),
@@ -1121,19 +1174,19 @@ impl App {
                 let r = modal::show(ctx, &th, &tr!("ui.mark.t"), fresh, 0, &bs, |ui| {
                     widgets::card(ui, &th, 14.0, |ui| {
                         ui.horizontal(|ui| {
-                            widgets::text(ui, &widgets::I_DISK.to_string(), theme::icons(20.0), th.t2);
+                            widgets::glyph(ui, widgets::I_DISK, theme::icons(sz::ICON_LG), th.t2);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                widgets::text(ui, &name, theme::semi(14.0), th.t);
+                                widgets::text(ui, &name, theme::semi(sz::BODY), th.t);
                                 if !info.is_empty() {
-                                    widgets::text(ui, info, theme::font(14.0), th.t2);
+                                    widgets::text(ui, info, theme::font(sz::BODY), th.t2);
                                 }
                             });
                         });
                     });
                     widgets::para(ui, &tr!("ui.mark.why"), th.t);
                     widgets::para(ui, &tr!("ui.mark.what"), th.t2);
-                    widgets::text(ui, &Path::new(place.as_str()).join(KIT_FOLDER).join(disk::MARKER).display().to_string(), theme::mono(13.0), th.t);
+                    widgets::text(ui, &Path::new(place.as_str()).join(KIT_FOLDER).join(disk::MARKER).display().to_string(), theme::mono(sz::MONO), th.t);
                     if !found.is_empty() {
                         widgets::para(ui, &tr!("upd.dest.unmarked", found.join(", ")), th.t2);
                     }
@@ -1186,7 +1239,7 @@ impl App {
                     }
                     for l in lines {
                         ui.horizontal_top(|ui| {
-                            widgets::text(ui, "•", theme::font(14.0), th.t);
+                            widgets::text(ui, "•", theme::font(sz::BODY), th.t);
                             widgets::para(ui, &l, th.t);
                         });
                     }
@@ -1324,8 +1377,11 @@ impl App {
                     ui.add_enabled_ui(enabled, |ui| self.nav(ui));
                 });
         }
+        if self.dirty && self.wizard.is_none() && self.draft.as_ref().is_some_and(|d| d.unchanged()) {
+            self.dirty = false;
+        }
         let restore_bar = self.wizard.is_none() && self.page == Page::Restore;
-        if self.wizard.is_some() || restore_bar || (self.dirty && matches!(self.page, Page::What | Page::Where | Page::When)) {
+        if self.wizard.is_some() || restore_bar || (self.dirty && (self.page == Page::Home || self.page.of_home())) {
             egui::TopBottomPanel::bottom("foot")
                 .show_separator_line(false)
                 .frame(egui::Frame::none().fill(th.footbg).inner_margin(Margin::symmetric(32.0, 12.0)))

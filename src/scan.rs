@@ -19,6 +19,8 @@ pub struct Found {
     pub def: bool,
     pub count: usize,
     pub gone: bool,
+    /// Id of the personal folder this project lies in (empty if none): it is saved with that folder while the folder is ticked.
+    pub inside: String,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct InvInfo {
@@ -32,7 +34,6 @@ pub struct ScanResult {
     pub items: Vec<Found>,
     pub inventory: Vec<InvInfo>,
     pub drives: Vec<sys::Drive>,
-    pub projects_inside: usize,
     pub elevated: bool,
 }
 
@@ -121,7 +122,7 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
 
     // ---- Personal folders, at their real location ----
     out.status(tr!("scan.personal"));
-    let mut personal_on: Vec<String> = vec![];
+    let mut personal: Vec<(String, String)> = vec![];
     for (id, known, def) in [("desktop", "Desktop", true), ("documents", "MyDocuments", true), ("pictures", "MyPictures", true),
                              ("videos", "MyVideos", false), ("music", "MyMusic", false), ("downloads", "Downloads", false)] {
         let Some(full) = sys::known_folder(known) else { continue };
@@ -129,12 +130,10 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
             continue;
         }
         let (bytes, partial) = measure(Path::new(&full), 2500);
-        if def {
-            personal_on.push(full.trim_end_matches('\\').to_string());
-        }
+        personal.push((id.to_string(), full.trim_end_matches('\\').to_string()));
         let mut item = new_item(id, "personal", &tr!(&format!("item.{}", id)), &sys::tokenize(&full), format!("files\\personal\\{}", known));
         item.known = known.into();
-        res.items.push(Found { item, full, bytes, partial, def, count: 0, gone: false });
+        res.items.push(Found { item, full, bytes, partial, def, count: 0, gone: false, inside: String::new() });
     }
 
     // ---- Project folders: look for git repositories ----
@@ -152,8 +151,8 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
     }
     repos.sort_by_key(|r| r.to_lowercase());
     repos.dedup_by_key(|r| r.to_lowercase());
-    res.projects_inside = repos.iter().filter(|r| under(r, &personal_on)).count();
-    repos.retain(|r| !under(r, &personal_on));
+    // Projects inside a personal folder stay on the list: the page hides them while that folder is ticked.
+    let personal_roots: Vec<String> = personal.iter().map(|p| p.1.clone()).collect();
     // Several projects in one folder are offered as that one folder.
     let mut by_parent: HashMap<String, Vec<String>> = HashMap::new();
     for r in &repos {
@@ -162,7 +161,8 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
     }
     let mut cands: Vec<(String, usize)> = vec![];
     for (parent, list) in by_parent {
-        let is_root = parent.trim_end_matches('\\').len() <= 2 || parent.eq_ignore_ascii_case(&profile);
+        let is_root = parent.trim_end_matches('\\').len() <= 2 || parent.eq_ignore_ascii_case(&profile)
+            || personal_roots.iter().any(|p| p.eq_ignore_ascii_case(parent.trim_end_matches('\\')));
         if list.len() >= 2 && !is_root {
             cands.push((parent, list.len()));
         } else {
@@ -186,7 +186,8 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
         }
         let (bytes, partial) = measure(Path::new(&path), 1000);
         let item = new_item(&format!("proj:{}", path), "projects", &leaf, &sys::tokenize(&path), format!("files\\projects\\{}", dn));
-        res.items.push(Found { item, full: path, bytes, partial, def: true, count, gone: false });
+        let inside = personal.iter().find(|p| under(&path, std::slice::from_ref(&p.1))).map(|p| p.0.clone()).unwrap_or_default();
+        res.items.push(Found { item, full: path, bytes, partial, def: true, count, gone: false, inside });
     }
 
     // ---- Settings of known programs, from the catalog ----
@@ -214,7 +215,7 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
         item.files = a.files.clone();
         item.secret = is_secret || a.secret;
         item.secret_files = a.secret_files.clone();
-        res.items.push(Found { item, full, bytes, partial, def: a.default.unwrap_or(true), count: 0, gone: false });
+        res.items.push(Found { item, full, bytes, partial, def: a.default.unwrap_or(true), count: 0, gone: false, inside: String::new() });
     }
 
     // ---- Lists and system things ----

@@ -150,6 +150,41 @@ pub enum Tone {
     Neutral,
 }
 
+/// The type scale, icon sizes and corner radii (px). Widgets and pages take sizes from here, not literals.
+pub mod sz {
+    pub const SMALL: f32 = 12.0;
+    pub const MONO: f32 = 13.0;
+    pub const BODY: f32 = 14.0;
+    pub const LEAD: f32 = 16.0;
+    pub const H2: f32 = 20.0;
+    pub const H1: f32 = 28.0;
+
+    pub const ICON_DOT: f32 = 11.0;
+    pub const ICON_XS: f32 = 12.0;
+    pub const ICON_SM: f32 = 14.0;
+    pub const ICON: f32 = 16.0;
+    pub const ICON_ROW: f32 = 18.0;
+    pub const ICON_LG: f32 = 20.0;
+    pub const ICON_BADGE: f32 = 26.0;
+
+    /// Check box.
+    pub const R_CHECK: f32 = 5.0;
+    /// A control inside a group with a 2 px inset (segments, icon buttons): R_GROUP − 2.
+    pub const R_INNER: f32 = 7.0;
+    /// Buttons, fields, rows, menu items.
+    pub const R_CONTROL: f32 = 8.0;
+    /// A group of controls (segmented choice).
+    pub const R_GROUP: f32 = 9.0;
+    /// Switch track (half its height).
+    pub const R_SWITCH: f32 = 10.0;
+    /// Chip (half its height).
+    pub const R_CHIP: f32 = 11.0;
+    /// Cards, tiles, banners.
+    pub const R_CARD: f32 = 12.0;
+    /// Glass panels and dialogs.
+    pub const R_PANEL: f32 = 16.0;
+}
+
 // ---- Fonts ------------------------------------------------------------------------
 pub fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
@@ -204,11 +239,11 @@ pub fn setup_fonts(ctx: &egui::Context) {
 pub fn apply(ctx: &egui::Context, th: &Theme) {
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
-        (TextStyle::Heading, semi(28.0)),
-        (TextStyle::Body, font(14.0)),
-        (TextStyle::Button, font(14.0)),
-        (TextStyle::Monospace, mono(13.0)),
-        (TextStyle::Small, font(12.0)),
+        (TextStyle::Heading, semi(sz::H1)),
+        (TextStyle::Body, font(sz::BODY)),
+        (TextStyle::Button, font(sz::BODY)),
+        (TextStyle::Monospace, mono(sz::MONO)),
+        (TextStyle::Small, font(sz::SMALL)),
     ]
     .into();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
@@ -219,7 +254,7 @@ pub fn apply(ctx: &egui::Context, th: &Theme) {
     v.override_text_color = Some(th.t);
     v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = th.modal;
-    v.window_rounding = Rounding::same(16.0);
+    v.window_rounding = Rounding::same(sz::R_PANEL);
     v.window_stroke = Stroke::new(1.0_f32, th.gs);
     v.extreme_bg_color = if th.dark { rgb(20, 24, 30) } else { rgb(255, 255, 255) };
     v.code_bg_color = th.logbg;
@@ -229,7 +264,7 @@ pub fn apply(ctx: &egui::Context, th: &Theme) {
     v.text_cursor.stroke = Stroke::new(2.0_f32, th.acct);
     v.text_cursor.blink = false; // a blinking cursor would wake the window twice a second
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive, &mut v.widgets.open] {
-        w.rounding = Rounding::same(8.0);
+        w.rounding = Rounding::same(sz::R_CONTROL);
         w.fg_stroke = Stroke::new(1.0_f32, th.t);
     }
     v.widgets.inactive.bg_fill = th.ctl;

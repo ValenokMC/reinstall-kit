@@ -147,7 +147,7 @@ fn run_inner(out: &Out) -> i32 {
         if let Ok(rd) = std::fs::read_dir(kit.join("_versions")) {
             let names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
             let (days, other): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| crate::update::is_day_folder(n));
-            note(tr!("chk.versions", days.len()));
+            note(tr!("chk.versions", crate::lang::plural(days.len(), "ui.pl.day")));
             if !other.is_empty() {
                 let list: Vec<&str> = other.iter().map(|s| s.as_str()).collect();
                 note(tr!("chk.versions.other", list.join(", ")));

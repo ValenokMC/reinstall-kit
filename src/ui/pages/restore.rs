@@ -1,4 +1,5 @@
 //! Restore: which kit, what to bring back, "Only show" first, the real thing behind a confirmation.
+use super::super::theme::sz;
 use super::super::theme::{font, mono, semi, Tone};
 use super::super::widgets::{self, Kind, Lead, Row};
 use super::super::{place_name, when, App, JobKind, Modal};
@@ -35,7 +36,7 @@ impl App {
                 ui.horizontal(|ui| {
                     widgets::spinner(ui, 18.0, th.acc);
                     let t = if self.job.as_ref().map(|j| j.kind == JobKind::RestoreDry).unwrap_or(false) { tr!("ui.rst.run.dry") } else { tr!("ui.rst.run") };
-                    widgets::text(ui, &t, semi(16.0), th.t);
+                    widgets::text(ui, &t, semi(sz::LEAD), th.t);
                 });
                 self.run_block(ui);
                 self.log_view(ui, 260.0);
@@ -53,7 +54,7 @@ impl App {
                         ui.set_width(w);
                         widgets::glass(ui, &th, 16.0, 16.0, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            widgets::text(ui, &tr!(h), semi(16.0), th.t);
+                            widgets::text(ui, &tr!(h), semi(sz::LEAD), th.t);
                             ui.add_space(4.0);
                             for &i in steps.iter() {
                                 let title = tr!(&format!("ui.rst.step.{}", restore::STEPS[i]));
@@ -84,7 +85,7 @@ impl App {
         let n = self.rst_on.iter().filter(|b| **b).count();
         let can = self.kit().is_some() && n > 0 && self.job.is_none();
         ui.horizontal(|ui| {
-            widgets::text(ui, &tr!("ui.rst.count", n, restore::STEPS.len()), font(14.0), th.t2);
+            widgets::text(ui, &tr!("ui.rst.count", n, restore::STEPS.len()), font(sz::BODY), th.t2);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if widgets::button(ui, &th, Kind::Primary, Some(widgets::I_VIEW), &tr!("rst.dlg.dry"), can).clicked() {
@@ -153,7 +154,7 @@ impl App {
                 };
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    widgets::text(ui, &title, semi(16.0), th.t);
+                    widgets::text(ui, &title, semi(sz::LEAD), th.t);
                     widgets::para(ui, &sub, th.t2);
                 });
             });
@@ -169,13 +170,13 @@ impl App {
                         }
                         if super::is_heading(l) {
                             ui.add_space(8.0);
-                            widgets::text(ui, &super::super::cap(&t.to_lowercase()), semi(14.0), th.t);
+                            widgets::text(ui, &super::super::cap(&t.to_lowercase()), semi(sz::BODY), th.t);
                         } else if !l.starts_with(' ') {
-                            ui.add(egui::Label::new(egui::RichText::new(t).font(font(14.0)).color(th.t2)).wrap());
+                            ui.add(egui::Label::new(egui::RichText::new(t).font(font(sz::BODY)).color(th.t2)).wrap());
                         } else {
                             ui.horizontal_top(|ui| {
                                 ui.add_space(12.0);
-                                ui.add(egui::Label::new(egui::RichText::new(t).font(mono(13.0)).color(th.t)).wrap());
+                                ui.add(egui::Label::new(egui::RichText::new(t).font(mono(sz::MONO)).color(th.t)).wrap());
                             });
                         }
                     }

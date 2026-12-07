@@ -1,6 +1,8 @@
-//! Home: one verdict for all places (the worst one wins), the four tiles and "What is saved".
+//! Home: one verdict for all places (the worst one wins) and three cards, What / Where / When, each
+//! with "Change".
+use super::super::theme::sz;
 use super::super::theme::{font, semi, Tone};
-use super::super::widgets::{self, Kind, Lead, Row, Tile};
+use super::super::widgets::{self, Kind, Lead, Row};
 use super::super::{place_name, plural, when, App, JobKind, Modal, Page};
 use crate::disk::Place;
 use crate::settings::{item_title, settings_path, GROUPS, INV_IDS};
@@ -18,6 +20,8 @@ pub struct Verdict {
     pub sub: String,
     /// A place without the marker: the main button becomes "Mark the disk…".
     pub fix: Option<String>,
+    /// The daily task is missing from Task Scheduler: the main button puts it back.
+    pub retask: bool,
 }
 
 /// Which verdict the home page shows; the place is the index of the one it is about.
@@ -83,6 +87,7 @@ struct PlaceLine {
 impl App {
     fn place_lines(&self) -> Vec<PlaceLine> {
         let Some(p) = &self.places else { return vec![] };
+        let single = p.list.len() == 1;
         p.list
             .iter()
             .map(|i| {
@@ -95,9 +100,11 @@ impl App {
                         None => (Tone::Neutral, tr!("ui.place.empty")),
                         Some(t) => {
                             let old = SystemTime::now().duration_since(t).unwrap_or_default() > STALE;
-                            let mut s = tr!("ui.place.updated", when(t));
+                            // With one place the verdict above already says when the kit was updated.
+                            let mut s = if single && !old { String::new() } else { tr!("ui.place.updated", when(t)) };
                             if let Some(d) = &i.drive {
-                                s = format!("{}  ·  {}", s, tr!("wiz.free", crate::lang::fmt_size(d.free)));
+                                let free = tr!("wiz.free", crate::lang::fmt_size(d.free));
+                                s = if s.is_empty() { free } else { format!("{}  ·  {}", s, free) };
                             }
                             (if old { Tone::Warn } else { Tone::Ok }, s)
                         }
@@ -113,7 +120,7 @@ impl App {
 
     /// The state of the kit as one verdict: the worst of all places.
     pub fn verdict(&self) -> Verdict {
-        let v = |tone, icon: Option<char>, title: String, sub: String| Verdict { tone, icon, title, sub, fix: None };
+        let v = |tone, icon: Option<char>, title: String, sub: String| Verdict { tone, icon, title, sub, fix: None, retask: false };
         let now = SystemTime::now();
         let states: Option<Vec<(&Place, Option<SystemTime>)>> = self.places.as_ref().map(|p| p.list.iter().map(|i| (&i.place, i.updated)).collect());
         let kind = verdict_kind(self.settings_err.is_some(), self.settings.is_some(), states.as_deref(), now);
@@ -156,13 +163,12 @@ impl App {
                 let scheduled = self.settings.as_ref().map_or(false, |s| s.schedule.enabled);
                 // The settings say "every day", but there is no such task in Task Scheduler (or it is off).
                 if scheduled && self.places.as_ref().and_then(|p| p.task) == Some(false) {
-                    return v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.attention"), format!("{} {}", tr!("ui.v.ok.s", when(last)), tr!("ui.v.notask")));
+                    let mut out = v(Tone::Warn, Some(widgets::I_WARN), tr!("ui.v.attention"), format!("{} {}", tr!("ui.v.ok.s", when(last)), tr!("ui.v.notask")));
+                    out.retask = true;
+                    return out;
                 }
-                let next = match &self.settings {
-                    Some(s) if s.schedule.enabled => tr!("ui.v.next", s.schedule.time),
-                    _ => tr!("ui.v.manual"),
-                };
-                v(Tone::Ok, Some(widgets::I_CHECK), tr!("ui.v.ok.t"), format!("{} {}", tr!("ui.v.ok.s", when(last)), next))
+                // The schedule itself is on the When card.
+                v(Tone::Ok, Some(widgets::I_CHECK), tr!("ui.v.ok.t"), tr!("ui.v.ok.s", when(last)))
             }
         }
     }
@@ -182,7 +188,9 @@ impl App {
             }
         });
         if self.settings.is_some() {
-            self.tiles(ui);
+            // The short cards first: the list of what is saved can be long.
+            self.where_card(ui);
+            self.when_card(ui);
             self.saved_panel(ui);
         }
     }
@@ -194,7 +202,7 @@ impl App {
             widgets::badge(ui, &th, tone, icon);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                ui.add(egui::Label::new(egui::RichText::new(title).font(semi(28.0)).color(th.t)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(title).font(semi(sz::H1)).color(th.t)).wrap());
                 if !sub.is_empty() {
                     widgets::para(ui, sub, th.t2);
                 }
@@ -208,7 +216,11 @@ impl App {
         self.hero_head(ui, v.tone, v.icon, &v.title, &v.sub);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if let Some(place) = v.fix.clone() {
+            if v.retask {
+                if widgets::button(ui, &th, Kind::Primary, Some(widgets::I_CLOCK), &tr!("ui.v.retask"), self.job.is_none()).clicked() {
+                    self.retask();
+                }
+            } else if let Some(place) = v.fix.clone() {
                 if widgets::button(ui, &th, Kind::Primary, None, &tr!("ui.mark.btn"), true).clicked() {
                     let info = self.drive_info(&place);
                     self.open_modal(Modal::Mark { place, info, found: vec![] });
@@ -229,20 +241,6 @@ impl App {
                 self.start_check();
             }
         });
-        let lines = self.place_lines();
-        if !lines.is_empty() {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for l in lines {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        widgets::status_dot(ui, &th, l.tone);
-                        widgets::text(ui, &l.name, semi(14.0), th.t);
-                        ui.add(egui::Label::new(egui::RichText::new(l.text).font(font(14.0)).color(th.t2)).wrap());
-                    });
-                }
-            });
-        }
     }
 
     fn hero_running(&mut self, ui: &mut egui::Ui) {
@@ -323,7 +321,7 @@ impl App {
         }
         let bad = groups.iter().flat_map(|g| g.1.iter()).filter(|i| i.0 == Tone::Warn).count();
         let (tone, icon, title) = if bad == 0 { (Tone::Ok, widgets::I_CHECK, tr!("ui.chk.ok")) } else { (Tone::Warn, widgets::I_WARN, tr!("ui.chk.bad", plural(bad, "ui.pl.remark"))) };
-        self.hero_head(ui, tone, Some(icon), &title, &tr!("ui.chk.s"));
+        self.hero_head(ui, tone, Some(icon), &title, "");
         let (cols, w) = widgets::columns(ui.available_width(), 260.0, 24.0, groups.len().max(1));
         for chunk in groups.chunks(cols) {
             ui.horizontal_top(|ui| {
@@ -333,7 +331,7 @@ impl App {
                         ui.set_width(w);
                         ui.spacing_mut().item_spacing.y = 6.0;
                         if !h.is_empty() {
-                            widgets::text(ui, h, semi(16.0), th.t);
+                            widgets::text(ui, h, semi(sz::LEAD), th.t);
                         }
                         for (t, s) in items {
                             ui.horizontal_top(|ui| {
@@ -355,78 +353,107 @@ impl App {
         });
     }
 
-    fn tiles(&mut self, ui: &mut egui::Ui) {
+    /// The head of a Home card: its title and "Change" at the right. True when "Change" is pressed.
+    fn card_head(&self, ui: &mut egui::Ui, title: &str) -> bool {
+        let th = self.th;
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
+            widgets::text(ui, title, semi(sz::LEAD), th.t);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = widgets::button(ui, &th, Kind::Link, None, &tr!("ui.change"), true);
+                // Three "Change" links on one page: the screen reader hears which one.
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, tr!("ui.change.of", title)));
+                go = r.clicked();
+            });
+        });
+        go
+    }
+
+    /// Where: each place with its state, and where keys and tokens may go.
+    fn where_card(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
         let Some(s) = &self.settings else { return };
-        let n = s.active_items().len() + INV_IDS.iter().filter(|i| s.inventory.get(i)).count();
-        let size: u64 = self
-            .last_scan
-            .as_ref()
-            .map(|sc| sc.items.iter().filter(|f| s.items.iter().any(|i| i.enabled && i.id.eq_ignore_ascii_case(&f.item.id))).map(|f| f.bytes).sum())
-            .unwrap_or(0);
-        let what_sub = if size > 0 { format!("≈ {}", lang::fmt_size(size)) } else { tr!("ui.tile.what.s") };
-        let first = self.places.as_ref().and_then(|p| p.list.first());
-        let (where_v, where_s, where_t) = match first {
-            None => (s.dests().first().cloned().unwrap_or_default(), String::new(), Tone::Neutral),
-            Some(i) => {
-                let path = if let Place::Ready(p) = &i.place { p.clone() } else { i.configured.clone() };
-                let more = self.places.as_ref().map(|p| p.list.len()).unwrap_or(1);
-                let (sub, tone) = match (&i.place, &i.drive) {
-                    (Place::Offline, _) => (tr!("ui.place.offline"), Tone::Warn),
-                    (Place::Unmarked(_), _) => (tr!("ui.place.nomark"), Tone::Err),
-                    (_, Some(d)) => (tr!("wiz.free", lang::fmt_size(d.free)), Tone::Neutral),
-                    _ => (String::new(), Tone::Neutral),
-                };
-                let sub = if more > 1 { format!("{}  ·  {}", tr!("ui.tile.where.more", more - 1), sub) } else { sub };
-                (place_name(&path, i.drive.as_ref()), sub, tone)
-            }
-        };
-        let (when_v, when_s) = if s.schedule.enabled { (tr!("ui.tile.daily"), tr!("ui.tile.at", s.schedule.time)) } else { (tr!("ui.tile.manual"), tr!("ui.tile.manual.s")) };
-        let days = plural(s.keep_versions_days as usize, "ui.pl.day");
-        let what_v = plural(n, "ui.pl.item");
-        let cap_what = tr!("ui.tile.what");
-        let cap_where = tr!("ui.tile.where");
-        let cap_when = tr!("ui.tile.when");
-        let cap_ver = tr!("ui.tile.versions");
-        let ver_s = tr!("ui.tile.versions.s");
-        let tiles = [
-            (Page::What, Tile { icon: widgets::I_LIST, caption: &cap_what, value: &what_v, sub: &what_sub, sub_tone: Tone::Neutral }),
-            (Page::Where, Tile { icon: widgets::I_DISK, caption: &cap_where, value: &where_v, sub: &where_s, sub_tone: where_t }),
-            (Page::When, Tile { icon: widgets::I_CLOCK, caption: &cap_when, value: &when_v, sub: &when_s, sub_tone: Tone::Neutral }),
-            (Page::Settings, Tile { icon: widgets::I_HISTORY, caption: &cap_ver, value: &days, sub: &ver_s, sub_tone: Tone::Neutral }),
-        ];
-        let (cols, w) = widgets::columns(ui.available_width(), 200.0, 12.0, 4);
-        let mut go = None;
-        for chunk in tiles.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                for (p, t) in chunk {
-                    if widgets::tile(ui, &th, t, w).clicked() {
-                        go = Some(*p);
-                    }
+        let enc_only = s.secrets_only_encrypted;
+        let dests = s.dests();
+        let lines = self.place_lines();
+        let title = tr!("ui.card.where");
+        let mut go = false;
+        widgets::glass(ui, &th, 16.0, 20.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            go = self.card_head(ui, &title);
+            if lines.is_empty() {
+                for d in &dests {
+                    widgets::text(ui, d, semi(sz::BODY), th.t);
                 }
+            }
+            for l in lines {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    widgets::status_dot(ui, &th, l.tone);
+                    // A long path takes at most 60% of the line and ends in "…", so the state beside it
+                    // always has room to wrap by words, not by letters.
+                    let name_w = (ui.available_width() * 0.6).max(120.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(name_w);
+                        let name = egui::Label::new(egui::RichText::new(&l.name).font(semi(sz::BODY)).color(th.t)).truncate();
+                        ui.add(name); // egui shows the whole path on hover when it is cut
+                    });
+                    ui.add(egui::Label::new(egui::RichText::new(l.text).font(font(sz::BODY)).color(th.t2)).wrap());
+                });
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                widgets::glyph(ui, widgets::I_LOCK, super::super::theme::icons(sz::ICON_SM), th.t2);
+                widgets::text(ui, &tr!(if enc_only { "ui.card.enc.on" } else { "ui.card.enc.off" }), font(sz::BODY), th.t2);
             });
+        });
+        if go {
+            self.go(Page::Where);
         }
-        if let Some(p) = go {
-            self.go(p);
+    }
+
+    /// When: the schedule and how long old versions are kept.
+    fn when_card(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let Some(s) = &self.settings else { return };
+        let sched = if s.schedule.enabled { tr!("ui.card.when.daily", s.schedule.time) } else { tr!("ui.card.when.manual") };
+        let keep = tr!("ui.card.when.keep", plural(s.keep_versions_days as usize, "ui.pl.day"));
+        let title = tr!("ui.card.when");
+        let mut go = false;
+        widgets::glass(ui, &th, 16.0, 20.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            go = self.card_head(ui, &title);
+            for (icon, line, main) in [(widgets::I_CLOCK, &sched, true), (widgets::I_HISTORY, &keep, false)] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    widgets::glyph(ui, icon, super::super::theme::icons(sz::ICON_SM), th.t2);
+                    widgets::text(ui, line, if main { semi(sz::BODY) } else { font(sz::BODY) }, if main { th.t } else { th.t2 });
+                });
+            }
+        });
+        if go {
+            self.go(Page::When);
         }
     }
 
     fn saved_panel(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
         let Some(s) = self.settings.clone() else { return };
+        let n = s.active_items().len() + INV_IDS.iter().filter(|i| s.inventory.get(i)).count();
+        let size: u64 = self
+            .last_scan
+            .as_ref()
+            .map(|sc| sc.items.iter().filter(|f| s.items.iter().any(|i| i.enabled && i.id.eq_ignore_ascii_case(&f.item.id))).map(|f| f.bytes).sum())
+            .unwrap_or(0);
+        let count = if size > 0 { tr!("ui.card.what.n", plural(n, "ui.pl.item"), lang::fmt_size(size)) } else { plural(n, "ui.pl.item") };
+        let title = tr!("pane.about");
         let mut go = false;
         widgets::glass(ui, &th, 16.0, 20.0, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal(|ui| {
-                ui.set_min_height(36.0);
-                widgets::text(ui, &tr!("pane.about"), semi(16.0), th.t);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::button(ui, &th, Kind::Link, None, &tr!("ui.change"), true).clicked() {
-                        go = true;
-                    }
-                });
-            });
+            go = self.card_head(ui, &title);
+            widgets::text(ui, &count, font(sz::BODY), th.t2);
             let mut groups: Vec<(String, Vec<(String, String)>)> = vec![];
             for g in GROUPS.iter().chain(["system"].iter()) {
                 let items: Vec<(String, String)> = if *g == "system" {

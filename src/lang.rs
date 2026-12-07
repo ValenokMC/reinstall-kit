@@ -56,6 +56,26 @@ pub fn has(key: &str) -> bool {
     with_table(|m| m.map(|m| m.contains_key(key)).unwrap_or(false))
 }
 
+/// Russian or English plural from "один|два|пять".
+pub fn plural(n: usize, key: &str) -> String {
+    let forms: Vec<String> = t(key).split('|').map(|s| s.to_string()).collect();
+    let i = if t("ui.lang") == "ru" {
+        let (m, h) = (n % 10, n % 100);
+        if m == 1 && h != 11 {
+            0
+        } else if (2..=4).contains(&m) && !(12..=14).contains(&h) {
+            1
+        } else {
+            2
+        }
+    } else if n == 1 {
+        0
+    } else {
+        1
+    };
+    format!("{} {}", n, forms.get(i).or(forms.last()).cloned().unwrap_or_default())
+}
+
 pub fn t(key: &str) -> String {
     with_table(|m| m.and_then(|m| m.get(key).cloned())).unwrap_or_else(|| key.to_string())
 }

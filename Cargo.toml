@@ -16,7 +16,7 @@ name = "stamp"
 path = "src/bin/stamp.rs"
 
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = ["glow"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "accesskit"] }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -1,5 +1,6 @@
 //! Our own dialog: the window darkens, the dialog sits in the middle, Esc means the first button
 //! ("Cancel" by convention), Enter presses the focused button, and the focus starts where the caller says.
+use super::theme::sz;
 use super::theme::{semi, Theme};
 use super::widgets::{button, Kind};
 use eframe::egui::{self, Align, Align2, Id, LayerId, Layout, Margin, Order, Rounding, Stroke};
@@ -28,14 +29,14 @@ pub fn show(ctx: &egui::Context, th: &Theme, title: &str, fresh: bool, focus: us
             egui::Frame::none()
                 .fill(th.modal)
                 .stroke(Stroke::new(1.0_f32, th.gs))
-                .rounding(Rounding::same(16.0))
+                .rounding(Rounding::same(sz::R_PANEL))
                 .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 24.0), blur: 64.0, spread: 0.0, color: egui::Color32::from_black_alpha(90) })
                 .show(ui, |ui| {
                     ui.set_width(width);
                     egui::Frame::none().inner_margin(Margin::same(24.0)).show(ui, |ui| {
                         ui.set_width(width - 48.0);
                         ui.spacing_mut().item_spacing.y = 12.0;
-                        ui.label(egui::RichText::new(title).font(semi(20.0)).color(th.t));
+                        ui.label(egui::RichText::new(title).font(semi(sz::H2)).color(th.t));
                         egui::ScrollArea::vertical().max_height((screen.height() - 220.0).max(120.0)).show(ui, body);
                     });
                     egui::Frame::none()
@@ -72,12 +73,12 @@ pub fn toast(ctx: &egui::Context, th: &Theme, text: &str) {
         egui::Frame::none()
             .fill(th.modal)
             .stroke(Stroke::new(1.0_f32, th.gs))
-            .rounding(Rounding::same(12.0))
+            .rounding(Rounding::same(sz::R_CARD))
             .inner_margin(Margin::symmetric(16.0, 10.0))
             .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: th.shadow })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(super::widgets::I_CHECK.to_string()).font(super::theme::icons(16.0)).color(th.ok));
+                    super::widgets::glyph(ui, super::widgets::I_CHECK, super::theme::icons(sz::ICON), th.ok);
                     ui.label(egui::RichText::new(text).color(th.t));
                 });
             });

@@ -425,6 +425,34 @@ fn every_screen_renders_in_both_themes_sizes_and_languages() {
     crate::lang::init("ru");
 }
 
+/// The step names at the top of the wizard (Backup drive, Backup contents, Schedule) sit beside the
+/// heading: no other text may be painted over them, whatever their length in either language.
+#[test]
+fn wizard_steps_do_not_cover_the_heading() {
+    let _l = crate::lang::test_lock();
+    for lang in LANGS {
+        crate::lang::init(lang);
+        for step in 1..=3u8 {
+            let ctx = new_ctx();
+            let mut a = wizard(&ctx, step);
+            for size in SIZES {
+                let what = format!("wizard {step} [{lang}] at {size:?}");
+                let out = settle(&ctx, &mut a, size);
+                let all = texts(&out);
+                for name in [tr!("ui.nav.where"), tr!("ui.nav.what"), tr!("ui.nav.when")] {
+                    let r = visible(&out, size, &name, &what);
+                    // the first painting of the name is the step; the same words lower down (the step's title) are not beside it
+                    for t in all.iter().filter(|t| t.text != name && t.rect.intersects(r)) {
+                        let overlap = t.rect.intersect(r);
+                        assert!(overlap.width() < 1.0 || overlap.height() < 1.0, "{what}: «{}» is painted over the step «{name}» ({:?} / {r:?})", t.text, t.rect);
+                    }
+                }
+            }
+        }
+    }
+    crate::lang::init("ru");
+}
+
 // ---- Clicks and keys -------------------------------------------------------------------------
 
 #[test]

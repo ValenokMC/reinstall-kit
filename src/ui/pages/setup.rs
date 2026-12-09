@@ -84,9 +84,13 @@ impl App {
     // ---- Wizard ----------------------------------------------------------------------
     pub(in super::super) fn wizard_body(&mut self, ui: &mut egui::Ui, step: u8) {
         let th = self.th;
+        let names = [tr!("ui.nav.where"), tr!("ui.nav.what"), tr!("ui.nav.when")];
+        // The steps on the right take as much room as their names need (circles 24, joins 20, gaps 8),
+        // so a longer name never slides under the heading on the left.
+        let steps_w: f32 = ui.fonts(|f| names.iter().map(|n| f.layout_no_wrap(n.clone(), semi(sz::BODY), th.t).size().x).sum::<f32>()) + 3.0 * 24.0 + 2.0 * 20.0 + 6.0 * 8.0 + 24.0;
         ui.horizontal_top(|ui| {
             let w = ui.available_width();
-            ui.allocate_ui_with_layout(egui::vec2((w - 320.0).max(300.0), 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2((w - steps_w).max(300.0), 0.0), Layout::top_down(Align::Min), |ui| {
                 if step == 1 {
                     super::head(ui, &th, &tr!("ui.wiz.hello"), &tr!("ui.wiz.hello.s"));
                 } else {
@@ -95,7 +99,6 @@ impl App {
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 ui.add_space(4.0);
-                let names = [tr!("ui.nav.where"), tr!("ui.nav.what"), tr!("ui.nav.when")];
                 ui.spacing_mut().item_spacing.x = 8.0;
                 for (i, n) in names.iter().enumerate().rev() {
                     let k = i as u8 + 1;

@@ -36,8 +36,8 @@ After the reinstall you open the kit, press one button, and the computer becomes
 
 1. Download `ReinstallKit-setup.exe` from the [Releases](../../releases) page and run it.
    Administrator rights are not needed: the program is installed for the current user.
-2. The program opens and walks you through three steps: **Where** (click a disk card), **What** (the program
-   has already ticked what it recommends) and **When**. Press **Save settings**.
+2. The program opens and walks you through three steps: **Backup drive** (click a disk card), **Backup contents** (the program
+   has already ticked what it recommends) and **Schedule**. Press **Save settings**.
 3. Press **Update now** once. After that the kit updates itself every day.
 
 Windows may show a "Windows protected your PC" warning because the installer is not signed.
@@ -108,7 +108,7 @@ Skip patterns: `/logs/**` counts from the top of the folder, `node_modules/**` o
 
 The list of known programs is built into the program ([assets/catalog.json](assets/catalog.json)).
 To add your own, put a `catalog.json` of the same form next to the program - its entries are added to
-the built-in ones and appear in **What to save** whenever their folder exists. Pull requests with new entries are welcome.
+the built-in ones and appear in **Backup contents** whenever their folder exists. Pull requests with new entries are welcome.
 
 ## What it does not do
 

@@ -465,6 +465,7 @@
   "upd.links": "{0}: links and junctions skipped: {1}. They point to other folders; their contents are not put in the kit. The list is in the copy log.",
   "upd.link.log": "link not copied (it points to another folder): {0}",
   "upd.cloud": "{0}: files only in the cloud (OneDrive and the like), not on this computer: {1}. They are not downloaded; copies already in the kit stay.",
+  "upd.busy": "{0}: files held by the open browser: {1}. This is not an error: their earlier copy stays in the kit. To save fresh ones, close the browser and update the kit.",
   "chk.dest.errors": "{0}: the last update ({1}) had errors, so the kit is not fresh in everything. Details: {2}",
   "ui.v.errors.s": "{0}: the last update ({1}) had errors and not everything was copied. Press Check to see where the details are, or Update now to try again.",
   "ui.v.notask": "But there is no task in Windows Task Scheduler, or it is off, so the kit will not update itself.",

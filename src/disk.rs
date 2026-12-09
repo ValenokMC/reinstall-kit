@@ -320,7 +320,7 @@ mod tests {
         // the written place loses its marker (its letter now belongs to another disk): the other one is used
         fs::remove_file(Path::new(&written).join(KIT_FOLDER).join(MARKER).as_path()).unwrap_or_else(|_| {
             // the marker is hidden: clear the attribute first
-            let _ = std::process::Command::new("attrib").args(["-h", &format!("{}\\{}\\{}", written, KIT_FOLDER, MARKER)]).output();
+            let _ = crate::testkit::cmd("attrib").args(["-h", &format!("{}\\{}\\{}", written, KIT_FOLDER, MARKER)]).output();
             fs::remove_file(Path::new(&written).join(KIT_FOLDER).join(MARKER)).unwrap();
         });
         assert_eq!(resolve(&written), Place::Ready(twin.clone()));

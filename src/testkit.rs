@@ -41,6 +41,15 @@ impl Drop for Tmp {
 pub fn put(p: &Path, text: &str) {
     put_bytes(p, text.as_bytes());
 }
+/// A console program for a test (cmd, attrib), started with no window. The test binary is a windowed
+/// program with no console of its own, so without this every call opens a terminal that stays on screen.
+pub fn cmd(prog: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut c = std::process::Command::new(prog);
+    c.creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null());
+    c
+}
 pub fn put_bytes(p: &Path, data: &[u8]) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, data).unwrap();

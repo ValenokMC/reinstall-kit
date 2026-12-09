@@ -678,7 +678,9 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                         }
                         let versions = kit.join("_versions").join(&stamp).join(&m.dest);
                         job.plan = Some(plan_sync(Path::new(&src), &kit.join(&m.dest), &versions, Some(kit), &ex, &m.files, ctl.threads(), &mut job.errs));
-                        if let Some(p) = &job.plan {
+                        if let Some(p) = &mut job.plan {
+                            // An open browser keeps its cookies and the like locked: not an error of the copy.
+                            p.busy_ok = m.group == "browsers";
                             ctl.plan(p.bytes());
                         }
                     }
@@ -724,6 +726,9 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                 }
                 if st.cloud > 0 {
                     out.line(tr!("upd.cloud", job.title, st.cloud));
+                }
+                if st.busy > 0 {
+                    out.line(tr!("upd.busy", job.title, st.busy));
                 }
                 if ctl.place_lost() {
                     break;

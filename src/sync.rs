@@ -147,6 +147,9 @@ pub struct Stats {
     pub links: u64,
     /// Cloud files that are not on this computer (only in OneDrive and the like): not copied, the kit keeps its copy.
     pub cloud: u64,
+    /// Files held open by a running program (a browser's cookies), where the plan allows that: not copied,
+    /// the kit keeps its copy, and it is not an error.
+    pub busy: u64,
 }
 
 /// Progress, cancellation and tuning of one running job (shared by all its threads).
@@ -320,6 +323,9 @@ fn scan_dir(dir: &Path, rel: &str, filter: &Filter, out: &mut Vec<Entry>, subs: 
         };
         let md = match ent.metadata() {
             Ok(m) => m,
+            // Deleted between listing the folder and looking at the file (a program's temporary file):
+            // it is simply not there any more.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 errors.push(format!("{}: {}", ent.path().display(), e));
                 continue;
@@ -493,11 +499,13 @@ pub struct Plan {
     pub links: Vec<String>,
     /// Cloud files not on this computer: not copied, their copies in the kit are kept.
     cloud: u64,
+    /// A file that its program holds open is not an error (a browser keeps its cookies open while it runs).
+    pub busy_ok: bool,
 }
 
 impl Plan {
     fn new(dst: PathBuf, versions: Option<PathBuf>) -> Plan {
-        Plan { dst, versions, tasks: vec![], extras: vec![], parts: vec![], problems: 0, refused: false, held: 0, links: vec![], cloud: 0 }
+        Plan { dst, versions, tasks: vec![], extras: vec![], parts: vec![], problems: 0, refused: false, held: 0, links: vec![], cloud: 0, busy_ok: false }
     }
     pub fn bytes(&self) -> u64 {
         self.tasks.iter().map(|t| t.len).sum()
@@ -708,11 +716,21 @@ enum Outcome {
     Done { versioned: bool },
     Failed(String),
     Stopped,
+    /// The file was deleted from the source after it was looked at: nothing to save.
+    Gone,
+    /// Held open by its program (only where the plan allows it): the kit keeps its copy.
+    Busy,
+}
+
+/// The file is open in a program that lets nobody read it (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION).
+fn is_busy(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32) | Some(33))
 }
 
 fn copy_small(src: &Path, tmp: &Path) -> io::Result<u64> {
     match fs::copy(src, tmp) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        // The kit folder for it is not there yet (a source file that is itself gone needs no folder).
+        Err(e) if e.kind() == io::ErrorKind::NotFound && src.symlink_metadata().is_ok() => {
             if let Some(p) = tmp.parent() {
                 fs::create_dir_all(p)?;
             }
@@ -832,13 +850,23 @@ fn rename_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-fn process(t: &Task, versions: Option<&Path>, ctl: &Ctl) -> Outcome {
+fn process(t: &Task, versions: Option<&Path>, ctl: &Ctl, busy_ok: bool) -> Outcome {
     let tmp = part_name(&t.target);
     let big = t.len >= ctl.big_from;
     let copied = if big { copy_big(&t.src, &tmp, ctl) } else { copy_small(&t.src, &tmp) };
     if let Err(e) = copied {
         let _ = fs::remove_file(&tmp);
-        return if e.kind() == io::ErrorKind::Interrupted { Outcome::Stopped } else { Outcome::Failed(format!("{}: {}", t.src.display(), e)) };
+        if e.kind() == io::ErrorKind::Interrupted {
+            return Outcome::Stopped;
+        }
+        // Asked of the source itself, not read from the error: a "not found" may also be about the kit side.
+        if matches!(t.src.symlink_metadata(), Err(m) if m.kind() == io::ErrorKind::NotFound) {
+            return Outcome::Gone;
+        }
+        if busy_ok && is_busy(&e) {
+            return Outcome::Busy;
+        }
+        return Outcome::Failed(format!("{}: {}", t.src.display(), e));
     }
     if !big {
         ctl.add(t.len);
@@ -875,7 +903,7 @@ struct Acc {
     handled: usize,
 }
 
-fn run_tasks(tasks: &[&Task], versions: Option<&Path>, ctl: &Ctl, threads: usize) -> Acc {
+fn run_tasks(tasks: &[&Task], versions: Option<&Path>, ctl: &Ctl, threads: usize, busy_ok: bool) -> Acc {
     let next = AtomicUsize::new(0);
     let work = || {
         let mut acc = Acc::default();
@@ -885,7 +913,7 @@ fn run_tasks(tasks: &[&Task], versions: Option<&Path>, ctl: &Ctl, threads: usize
             }
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(t) = tasks.get(i) else { break };
-            match process(t, versions, ctl) {
+            match process(t, versions, ctl, busy_ok) {
                 Outcome::Done { versioned } => {
                     acc.st.copied += 1;
                     acc.st.bytes += t.len;
@@ -894,6 +922,11 @@ fn run_tasks(tasks: &[&Task], versions: Option<&Path>, ctl: &Ctl, threads: usize
                 }
                 Outcome::Failed(e) => {
                     acc.errs.push(e);
+                    acc.handled += 1;
+                }
+                Outcome::Gone => acc.handled += 1,
+                Outcome::Busy => {
+                    acc.st.busy += 1;
                     acc.handled += 1;
                 }
                 Outcome::Stopped => break,
@@ -922,6 +955,7 @@ fn run_tasks(tasks: &[&Task], versions: Option<&Path>, ctl: &Ctl, threads: usize
                 total.st.copied += a.st.copied;
                 total.st.bytes += a.st.bytes;
                 total.st.versioned += a.st.versioned;
+                total.st.busy += a.st.busy;
                 total.errs.extend(a.errs);
                 total.handled += a.handled;
             }
@@ -970,12 +1004,13 @@ pub fn execute(plan: &Plan, dry: bool, ctl: &Ctl, errors: &mut Vec<String>) -> S
         st.copied += a.st.copied;
         st.bytes += a.st.bytes;
         st.versioned += a.st.versioned;
+        st.busy += a.st.busy;
         errors.extend(a.errs);
         handled += a.handled;
     };
-    let a = run_tasks(&small, versions, ctl, ctl.threads());
+    let a = run_tasks(&small, versions, ctl, ctl.threads(), plan.busy_ok);
     add(a, &mut st, errors);
-    let a = run_tasks(&big, versions, ctl, 1);
+    let a = run_tasks(&big, versions, ctl, 1, plan.busy_ok);
     add(a, &mut st, errors);
 
     // What is in the kit but no longer on the computer goes to versions.
@@ -1202,6 +1237,45 @@ mod tests {
     }
 
     // Finding 1 (stop): a big copy that is cancelled halfway leaves the old version and no leftovers.
+    // A browser keeps its cookies open; a program deletes its temporary files while they are copied.
+    #[test]
+    fn busy_and_vanished_files_are_not_errors() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let b = base("busy");
+        let (src, dst, ver) = (b.join("src"), b.join("dst"), b.join("ver"));
+        put(&src.join("Network/Cookies"), "old");
+        sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        put(&src.join("Network/Cookies"), "fresh");
+        put(&src.join("tmp/gone.pma"), "x");
+        let mut errs = vec![];
+        let mut plan = plan_sync(&src, &dst, &ver, None, &[], &[], 2, &mut errs);
+        assert_eq!(plan.tasks.len(), 2);
+        // after the plan: one file is deleted, the other is held open by its program
+        fs::remove_dir_all(src.join("tmp")).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(src.join("Network/Cookies")).unwrap();
+
+        // where the plan does not allow busy files (not a browser) it stays an error; a vanished file never is
+        let st = execute(&plan, false, &ctl(2), &mut errs);
+        assert_eq!((st.copied, st.errors, st.busy), (0, 1, 0), "{:?}", errs);
+        assert!(errs.iter().all(|e| !e.contains("gone.pma")), "{:?}", errs);
+        assert!(!dst.join("tmp").exists(), "no empty folder for a file that is gone");
+
+        // a browser's profile: the busy file is counted apart, the kit keeps its earlier copy
+        errs.clear();
+        plan.busy_ok = true;
+        let st = execute(&plan, false, &ctl(2), &mut errs);
+        assert_eq!((st.copied, st.errors, st.busy, st.stopped), (0, 0, 1, false), "{:?}", errs);
+        assert_eq!(fs::read_to_string(dst.join("Network/Cookies")).unwrap(), "old");
+        assert!(!dst.join("Network/Cookies.rk-part").exists());
+
+        // once the browser is closed the fresh copy goes in, the old one to versions
+        drop(lock);
+        let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs);
+        assert_eq!((st.copied, st.versioned, st.errors), (1, 1, 0), "{:?}", errs);
+        assert_eq!(fs::read_to_string(dst.join("Network/Cookies")).unwrap(), "fresh");
+    }
+
     #[test]
     fn stopped_big_copy_keeps_the_old_version() {
         let b = base("stop");
@@ -1216,7 +1290,7 @@ mod tests {
         let plan = plan_sync(&src, &dst, &ver, None, &[], &[], 1, &mut errs);
         assert_eq!(plan.tasks.len(), 1);
         c.request_stop(); // the window's Stop button, pressed while the file is being copied
-        let o = process(&plan.tasks[0], plan.versions.as_deref(), &c);
+        let o = process(&plan.tasks[0], plan.versions.as_deref(), &c, false);
         assert!(matches!(o, Outcome::Stopped));
         assert_eq!(fs::read_to_string(dst.join("big.bin")).unwrap(), "old");
         assert!(!dst.join("big.bin.rk-part").exists());
@@ -1653,19 +1727,19 @@ mod tests {
         let (src, dst, ver, elsewhere) = (b.join("src"), b.join("dst"), b.join("ver"), b.join("elsewhere"));
         put(&src.join("real.txt"), "real");
         put(&elsewhere.join("secret.txt"), "not part of the set");
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(src.join("link")).arg(&elsewhere).output().map(|o| o.status.success()).unwrap_or(false);
+        let ok = crate::testkit::cmd("cmd").args(["/c", "mklink", "/J"]).arg(src.join("link")).arg(&elsewhere).output().map(|o| o.status.success()).unwrap_or(false);
         if !ok {
             return; // cannot make a junction here: nothing to test
         }
         // and a loop: a junction back to the parent
-        let _ = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(elsewhere.join("loop")).arg(&src).output();
+        let _ = crate::testkit::cmd("cmd").args(["/c", "mklink", "/J"]).arg(elsewhere.join("loop")).arg(&src).output();
         let mut errs = vec![];
         let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs);
         assert_eq!((st.copied, st.errors, st.links), (1, 0, 1), "{:?}", errs);
         assert_eq!(tree(&dst), vec![("real.txt".to_string(), b"real".to_vec())]);
         // removing the junction does not delete what it pointed to
-        let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(src.join("link")).output();
-        let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(elsewhere.join("loop")).output();
+        let _ = crate::testkit::cmd("cmd").args(["/c", "rmdir"]).arg(src.join("link")).output();
+        let _ = crate::testkit::cmd("cmd").args(["/c", "rmdir"]).arg(elsewhere.join("loop")).output();
         assert!(elsewhere.join("secret.txt").is_file());
     }
 
@@ -1846,7 +1920,7 @@ mod tests {
     }
 
     fn attrib(args: &[&str], p: &Path) {
-        let ok = std::process::Command::new("attrib").args(args).arg(p).output().map(|o| o.status.success()).unwrap_or(false);
+        let ok = crate::testkit::cmd("attrib").args(args).arg(p).output().map(|o| o.status.success()).unwrap_or(false);
         assert!(ok, "attrib {:?} {}", args, p.display());
     }
 
@@ -1884,13 +1958,13 @@ mod tests {
         let c = ctl(2);
         sync(&src, &dst, &ver, &[], &[], false, &c, &mut vec![]);
         fs::rename(src.join("docs"), &elsewhere).unwrap();
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(src.join("docs")).arg(&elsewhere).output().map(|o| o.status.success()).unwrap_or(false);
+        let ok = crate::testkit::cmd("cmd").args(["/c", "mklink", "/J"]).arg(src.join("docs")).arg(&elsewhere).output().map(|o| o.status.success()).unwrap_or(false);
         if !ok {
             return;
         }
         let mut errs = vec![];
         let st = sync(&src, &dst, &ver, &[], &[], false, &c, &mut errs);
-        let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(src.join("docs")).output();
+        let _ = crate::testkit::cmd("cmd").args(["/c", "rmdir"]).arg(src.join("docs")).output();
         assert_eq!((st.links, st.versioned, st.errors), (1, 0, 0), "{:?}", errs);
         assert!(dst.join("docs").join("a.txt").is_file());
         assert!(elsewhere.join("a.txt").is_file());

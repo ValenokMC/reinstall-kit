@@ -1125,3 +1125,33 @@ fn settings_release_states_and_links_without_network() {
         click_link(&mut a, &out, &tr!("ui.release.page"), PAGE);
     }
 }
+
+#[test]
+fn discovered_is_collapsed_and_opt_in() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let ctx = new_ctx();
+    let a = app(&ctx, None);
+    assert!(!a.open.contains("discovered"));
+    assert!(crate::settings::GROUPS.contains(&"discovered"));
+    let mut result = scan();
+    let f = &mut result.items[0];
+    f.item.group = "discovered".into();
+    f.item.id = "discovered:sample".into();
+    f.def = false;
+    f.item.enabled = false;
+    assert!(!build_rows(&result, None)[0].on);
+    let dir = TempDir::new("discovered");
+    let file = dir.0.join("settings.json");
+    let mut a = app_with(&ctx, Ok(None), None, file.clone());
+    a.last_scan = Some(result.clone());
+    a.ensure_draft();
+    a.fill_rows();
+    a.draft.as_mut().unwrap().rows[0].on = true;
+    a.write_settings(vec![]);
+    let saved = Settings::load(&file).unwrap();
+    let rows = build_rows(&result, Some(&saved));
+    assert!(rows[0].on);
+    assert_eq!(rows.iter().filter(|r| r.group == "discovered").count(), 1);
+    assert_eq!(build_rows(&ScanResult::default(), Some(&saved))[0].group, "discovered");
+}

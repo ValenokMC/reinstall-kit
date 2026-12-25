@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const KIT_FOLDER: &str = "ReinstallKit";
-pub const GROUPS: [&str; 11] = ["personal", "projects", "custom", "editors", "ai", "make", "dev", "gaming", "other", "browsers", "secrets"];
+pub const GROUPS: [&str; 12] = ["personal", "projects", "custom", "editors", "ai", "make", "dev", "gaming", "other", "discovered", "browsers", "secrets"];
 pub const INV_IDS: [&str; 8] = ["programs", "extensions", "packages", "tasks", "startup", "wsl", "wifi", "drivers"];
 pub const JUNK: [&str; 9] = ["node_modules/**", ".venv/**", "venv/**", "__pycache__/**", ".pytest_cache/**", ".mypy_cache/**", "*.pyc", "Thumbs.db", "desktop.ini"];
 

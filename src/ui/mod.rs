@@ -429,7 +429,7 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
             let full = sys::item_path(it);
             let gone = !Path::new(&full).is_dir();
             rows.push(Row {
-                group: "custom".into(),
+                group: if it.group == "discovered" { it.group.clone() } else { "custom".into() },
                 title: item_title(it),
                 sub: row_sub(&full, &it.files, 0),
                 on: true,

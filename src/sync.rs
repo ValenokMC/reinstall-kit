@@ -13,7 +13,7 @@ use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const REPARSE: u32 = 0x400;
 /// A cloud file (OneDrive "Files On-Demand" and the like) whose data is not on this computer:
@@ -42,45 +42,42 @@ pub fn long(p: &Path) -> PathBuf {
 // "/logs/**"  - from the top of the folder;   "node_modules/**", "*.pyc" - at any depth;
 // "*" does not cross a folder boundary, "**" does, "?" is one character. Case does not matter.
 pub struct Filter {
-    pats: Vec<(bool, Vec<char>)>,
+    pats: Vec<(bool, String)>,
 }
 
-fn gm(p: &[char], s: &[char]) -> bool {
-    if p.is_empty() {
-        return s.is_empty();
-    }
-    if p[0] == '*' {
-        if p.len() > 1 && p[1] == '*' {
-            let rest = &p[2..];
-            let rest2 = if rest.first() == Some(&'/') { Some(&rest[1..]) } else { None };
-            for i in 0..=s.len() {
-                if gm(rest, &s[i..]) {
-                    return true;
-                }
-                if let Some(r2) = rest2 {
-                    if (i == 0 || s[i - 1] == '/') && gm(r2, &s[i..]) {
-                        return true;
-                    }
-                }
+// Both strings are lowercase. Only wildcards need to advance by a Unicode scalar.
+fn gm(mut p: &str, mut s: &str) -> bool {
+    while !p.is_empty() {
+        if let Some(rest) = p.strip_prefix("**") {
+            if rest.is_empty() || rest.strip_prefix('/').is_some_and(|r| gm(r, s)) {
+                return true;
             }
-            false
-        } else {
-            let rest = &p[1..];
-            for i in 0..=s.len() {
-                if gm(rest, &s[i..]) {
-                    return true;
-                }
-                if i < s.len() && s[i] == '/' {
-                    break;
-                }
-            }
-            false
+            return s.char_indices().any(|(i, _)| gm(rest, &s[i..])) || gm(rest, "");
         }
-    } else if !s.is_empty() && ((p[0] == '?' && s[0] != '/') || p[0] == s[0]) {
-        gm(&p[1..], &s[1..])
-    } else {
-        false
+        if let Some(rest) = p.strip_prefix('*') {
+            loop {
+                if gm(rest, s) { return true; }
+                if s.is_empty() || s.starts_with('/') { return false; }
+                s = &s[first_width(s)..];
+            }
+        }
+        if s.is_empty() { return false; }
+        if p.starts_with('?') {
+            if s.starts_with('/') { return false; }
+            p = &p[1..];
+            s = &s[first_width(s)..];
+        } else {
+            let n = first_width(p);
+            let Some(tail) = s.strip_prefix(&p[..n]) else { return false };
+            p = &p[n..];
+            s = tail;
+        }
     }
+    s.is_empty()
+}
+
+fn first_width(s: &str) -> usize {
+    if s.as_bytes()[0].is_ascii() { 1 } else { s.chars().next().unwrap().len_utf8() }
 }
 
 impl Filter {
@@ -91,8 +88,8 @@ impl Filter {
             .map(|p| {
                 let p = p.trim().replace('\\', "/").to_lowercase();
                 match p.strip_prefix('/') {
-                    Some(rest) => (true, rest.chars().collect()),
-                    None => (false, p.chars().collect()),
+                    Some(rest) => (true, rest.to_owned()),
+                    None => (false, p),
                 }
             })
             .collect();
@@ -100,10 +97,17 @@ impl Filter {
     }
     /// `rel` is the path inside the folder, with forward slashes.
     pub fn excluded(&self, rel: &str) -> bool {
-        let s: Vec<char> = rel.to_lowercase().chars().collect();
+        if self.pats.is_empty() { return false; }
+        let lower;
+        let s = if rel.is_ascii() && !rel.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            rel
+        } else {
+            lower = rel.to_lowercase();
+            &lower
+        };
         for (anchored, p) in &self.pats {
             if *anchored {
-                if gm(p, &s) {
+                if gm(p, s) {
                     return true;
                 }
             } else {
@@ -112,7 +116,7 @@ impl Filter {
                     if gm(p, &s[start..]) {
                         return true;
                     }
-                    match s[start..].iter().position(|&c| c == '/') {
+                    match s[start..].find('/') {
                         Some(i) => start += i + 1,
                         None => break,
                     }
@@ -1095,26 +1099,35 @@ pub fn find_parts(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Folder size with a time limit, so a huge folder never stalls the scan. Returns (bytes, cut short).
+#[allow(dead_code)]
 pub fn measure(path: &Path, limit_ms: u128) -> (u64, bool) {
-    let start = std::time::Instant::now();
+    measure_filtered(path, None, Duration::from_millis(limit_ms.try_into().unwrap_or(u64::MAX)))
+}
+
+pub fn measure_filtered(root: &Path, filter: Option<&Filter>, limit: Duration) -> (u64, bool) {
+    let start = Instant::now();
     let mut bytes = 0u64;
-    let mut stack = vec![long(path)];
-    while let Some(dir) = stack.pop() {
-        if start.elapsed().as_millis() > limit_ms {
-            return (bytes, true);
-        }
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                if let Ok(md) = ent.metadata() {
-                    if is_link(&md) || is_cloud_only(&md) {
-                        continue;
-                    }
-                    if md.is_dir() {
-                        stack.push(ent.path());
-                    } else {
-                        bytes += md.len();
-                    }
-                }
+    let filter = filter.filter(|f| !f.is_empty());
+    let mut stack = vec![(long(root), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        if start.elapsed() >= limit { return (bytes, true); }
+        let Ok(rd) = fs::read_dir(dir) else { continue };
+        for ent in rd.flatten() {
+            if start.elapsed() >= limit { return (bytes, true); }
+            let Ok(md) = ent.metadata() else { continue };
+            if is_link(&md) || is_cloud_only(&md) { continue; }
+            let mut rel = String::new();
+            if let Some(f) = filter {
+                rel = format!("{}{}", prefix, ent.file_name().to_string_lossy());
+                if md.is_dir() {
+                    if f.dir_excluded(&rel) { continue; }
+                    rel.push('/');
+                } else if f.excluded(&rel) { continue; }
+            }
+            if md.is_dir() {
+                stack.push((ent.path(), rel));
+            } else {
+                bytes += md.len();
             }
         }
     }
@@ -1602,6 +1615,19 @@ mod tests {
         let st = sync(&src, &dst, &ver, &[], &[], false, &ctl(2), &mut errs);
         assert_eq!((st.versioned, st.errors), (1, 0), "{:?}", errs);
         assert_eq!(tree(&ver).len(), 1);
+    }
+
+    #[test]
+    fn filtered_size_and_unicode_globs() {
+        let sb = crate::testkit::Sandbox::new("filtered");
+        let root = sb.src.join("data");
+        for file in ["src/ok", "src/Node_Modules/file", "a/Я.tmp", "a/ab.tmp"] {
+            crate::testkit::put(&root.join(file), "xx");
+        }
+        let filter = f(&["NODE_MODULES/**", "?.TMP", "К?Ш/**"]);
+        assert!(filter.excluded("sub/кэш/data"));
+        assert!(!filter.excluded("sub/кааш/data"));
+        assert_eq!(measure_filtered(&root, Some(&filter), Duration::from_secs(5)), (4, false));
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 Last updated: 2026-12-25. Also see [`README.md`](../README.md) and [`README.ru.md`](../README.ru.md).
 
+## Release v1.4.0 (2026-12-25)
+
+- Scanning uses up to four concurrent workers, avoids a duplicate profile walk, and measures filtered content. Glob matching no longer builds character vectors per path.
+- The existing `inventory/` folder now includes `programs-report.md` alongside the unchanged winget JSON and registry CSV formats. The report combines winget, registry, current-user Store apps and top-level custom folders and installers. Name matching is approximate. Wi-Fi XML is reused in memory only after checking each target's encryption policy.
+- Other apps (AppData) is collapsed and opt-in. Discovery skips catalog vendors, system folders and caches, with time limits and up to 40 suggestions. Selected folders restore under Apps. Both languages have 525 matching keys.
+- Verification: 142 release tests passed, including filter, discovery (with `%APPDATA%\...` env expansion), selection persistence, inventory, Wi-Fi guard and contrast coverage. Zero raw UI literal matches outside `theme.rs`. `build.ps1 -Installer` built `ReinstallKit.exe` and `ReinstallKit-setup.exe`. Live multi-drive backup and performance benchmarks were not run.
+
 ## Release v1.3.1 (2026-12-25)
 
 - Settings → About now checks for program updates only on click. A worker runs system curl without a console, reads the latest GitHub release tag and compares the three numeric version components. Download and release notes open fixed GitHub URLs in the browser. There is no automatic installation or startup request.
@@ -18,7 +25,8 @@ Last updated: 2026-12-25. Also see [`README.md`](../README.md) and [`README.ru.m
 
 ## Current state
 
-- **Latest release:** **v1.3.1** (2026-12-25) — on-demand GitHub Releases update check in Settings → About, built and published to GitHub Releases (`ReinstallKit.exe` + `ReinstallKit-setup.exe`).
+- **Latest release:** **v1.4.0** (2026-12-25) — faster parallel scanning & filtering, 4-source `programs-report.md`, and opt-in AppData auto-discovery, published to GitHub Releases (`ReinstallKit.exe` + `ReinstallKit-setup.exe`).
+- **Previous release (v1.3.1, 2026-12-25):** on-demand GitHub Releases update check in Settings → About.
 - **Previous release (v1.3.0, 2026-12-25):** full UI Canon redesign (Variant A).
 - **Previous release (v1.2.0, 2026-12-09):** Core copy engine rewrite, dark/light/Windows themes, safe graphics mode, open browser file handling, screen reader support.
 

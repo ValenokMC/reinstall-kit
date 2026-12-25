@@ -1,7 +1,7 @@
 //! Looks at this computer and suggests what to save. Read-only.
 use crate::out::{Msg, Out};
-use crate::settings::{catalog, Item, Settings, KIT_FOLDER};
-use crate::sync::measure;
+use crate::settings::{catalog, Item, Settings};
+use crate::sync::{measure_filtered, Filter};
 use crate::sys;
 use crate::tr;
 use serde::Serialize;
@@ -76,6 +76,7 @@ fn find_repos(root: &str, max_depth: usize, deadline: Instant, skip_top: Option<
         let mut subs = vec![];
         let (mut is_repo, mut is_kit) = (false, false);
         for ent in rd.flatten() {
+            if Instant::now() >= deadline { return; }
             let Ok(md) = ent.metadata() else { continue };
             if !md.is_dir() {
                 continue;
@@ -117,6 +118,88 @@ fn find_repos(root: &str, max_depth: usize, deadline: Instant, skip_top: Option<
     }
 }
 
+// File-only entries at %USERPROFILE% do not cover the entire profile.
+fn catalog_coverage(apps: &[crate::settings::CatalogApp], paths: &[String]) -> Vec<String> {
+    let mut covered = vec![];
+    for (app, root) in apps.iter().zip(paths) {
+        if app.files.is_empty() {
+            covered.push(root.clone());
+        } else {
+            covered.extend(app.files.iter().map(|f| Path::new(root).join(f).display().to_string()));
+        }
+    }
+    covered
+}
+
+fn discover_apps(roots: &[(&str, String)], catalog_paths: &[String]) -> Vec<Found> {
+    const SKIP: &[&str] = &["microsoft", "windows", "packages", "temp", "cache", "crashdumps", "d3dscache",
+        "nvidia", "nvidia corporation", "amd", "intel", "google", "mozilla", "programs", "elevateddiagnostics",
+        "connecteddevicesplatform", "comms", "peerdistrepub", "publishers", "squirreltemp", "pip", "npm-cache",
+        "uv", "nuget", "yarn", "pnpm", "fontconfig", "iconcache", "application data", "temporary internet files"];
+    let mut result = Vec::new();
+    let covered: Vec<_> = catalog_paths.iter().map(|p| p.replace('/', "\\").trim_end_matches('\\').to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    let mut excludes: Vec<String> = crate::settings::JUNK.iter().map(|p| p.to_string()).collect();
+    excludes.extend(["Cache/**", "Code Cache/**", "GPUCache/**", "Crashpad/**", "Temp/**"].map(String::from));
+    let filter = Filter::new(&excludes);
+    for (token, root) in roots {
+        if root.is_empty() { continue; }
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        for e in entries.flatten() {
+            let now = Instant::now();
+            if now >= deadline { break; }
+            let Ok(name) = e.file_name().into_string() else { continue };
+            if SKIP.contains(&name.to_lowercase().as_str()) || name.starts_with('.') { continue; }
+            let Ok(md) = e.metadata() else { continue };
+            if !md.is_dir() || md.file_attributes() & 0x400 != 0 { continue; }
+            let full = e.path().to_string_lossy().into_owned();
+            let key = full.to_lowercase();
+            let path = Path::new(&key);
+            if covered.iter().any(|p| path.starts_with(p) || Path::new(p).starts_with(path)) || !seen.insert(key) { continue; }
+            let limit = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(45));
+            let (bytes, partial) = measure_filtered(&e.path(), Some(&filter), limit);
+            if bytes == 0 { continue; }
+            let path = format!(r"%{}%\{}", token, name);
+            let mut item = new_item(&format!("discovered:{token}:{name}"), "discovered", &name, &path,
+                format!(r"files\apps\discovered\{}\{}", token, name));
+            item.enabled = false;
+            item.exclude = excludes.clone();
+            result.push(Found { item, full, bytes, partial, def: false, count: 0, gone: false, inside: String::new() });
+        }
+    }
+    result.sort_by_key(|r| (std::cmp::Reverse(r.bytes), r.full.to_lowercase()));
+    result.truncate(40);
+    result
+}
+
+fn measure_items(items: &mut [Found], settings: Option<&Settings>) {
+    let default_settings = Settings::default();
+    let settings = settings.unwrap_or(&default_settings);
+    let queue = std::sync::Mutex::new(items.iter_mut());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let Some(f) = queue.lock().unwrap().next() else { break };
+                let item = settings.items.iter().find(|i| i.enabled && i.id.eq_ignore_ascii_case(&f.item.id)).unwrap_or(&f.item);
+                let mut patterns = item.exclude.clone();
+                if matches!(item.group.as_str(), "personal" | "projects") {
+                    patterns.extend(settings.exclude_always.iter().cloned());
+                }
+                let filter = Filter::new(&patterns);
+                let root = Path::new(&f.full);
+                if !item.files.is_empty() {
+                    f.bytes = item.files.iter().filter(|p| !filter.excluded(&p.replace('\\', "/")))
+                        .filter_map(|p| std::fs::metadata(root.join(p)).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum();
+                    continue;
+                }
+                let ms = match item.group.as_str() { "personal" => 2500, "projects" => 1000, _ => 400 };
+                (f.bytes, f.partial) = measure_filtered(root, Some(&filter), Duration::from_millis(ms));
+            });
+        }
+    });
+}
+
 pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
     let mut res = ScanResult { elevated: sys::is_elevated(), ..Default::default() };
 
@@ -129,11 +212,10 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
         if !Path::new(&full).is_dir() {
             continue;
         }
-        let (bytes, partial) = measure(Path::new(&full), 2500);
         personal.push((id.to_string(), full.trim_end_matches('\\').to_string()));
         let mut item = new_item(id, "personal", &tr!(&format!("item.{}", id)), &sys::tokenize(&full), format!("files\\personal\\{}", known));
         item.known = known.into();
-        res.items.push(Found { item, full, bytes, partial, def, count: 0, gone: false, inside: String::new() });
+        res.items.push(Found { item, full, bytes: 0, partial: false, def, count: 0, gone: false, inside: String::new() });
     }
 
     // ---- Project folders: look for git repositories ----
@@ -141,14 +223,31 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
     let dest_roots: Vec<String> = settings.map(|s| s.dests().iter().map(|d| d.trim_end_matches('\\').to_string()).collect()).unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(25);
     let drives = sys::drives();
-    let mut repos: Vec<String> = vec![];
-    for d in drives.iter().filter(|d| !d.removable) {
-        find_repos(&d.root, 4, deadline, if d.system { Some("Users") } else { None }, &dest_roots, &mut repos);
-    }
     let profile = std::env::var("USERPROFILE").unwrap_or_default();
-    if !profile.is_empty() {
-        find_repos(&profile, 4, deadline, None, &dest_roots, &mut repos);
-    }
+    let apps = catalog();
+    let catalog_paths: Vec<_> = apps.iter().map(|a| sys::expand(&a.path).replace('/', "\\")).collect();
+    let (mut repos, discovered, tasks, wifi, winget) = std::thread::scope(|scope| {
+        let discovery = scope.spawn(|| {
+            let roots = ["APPDATA", "LOCALAPPDATA"].map(|key| (key, std::env::var(key).unwrap_or_default()));
+            discover_apps(&roots, &catalog_coverage(&apps, &catalog_paths))
+        });
+        let tasks = scope.spawn(|| sys::user_tasks().len());
+        let tools = scope.spawn(|| (sys::run_ok("netsh", &["wlan", "show", "profiles"]), sys::has_tool("winget")));
+        let mut repos = vec![];
+        // Reserve the profile for its own deeper walk, including redirected profiles.
+        let mut skip = dest_roots.clone();
+        if !profile.is_empty() { skip.push(profile.trim_end_matches('\\').to_string()); }
+        for d in drives.iter().filter(|d| !d.removable) {
+            if !d.root.trim_end_matches('\\').eq_ignore_ascii_case(profile.trim_end_matches('\\')) {
+                find_repos(&d.root, 4, deadline, if d.system { Some("Users") } else { None }, &skip, &mut repos);
+            }
+        }
+        if !profile.is_empty() && !under(&profile, &dest_roots) {
+            find_repos(&profile, 4, deadline, None, &dest_roots, &mut repos);
+        }
+        let (wifi, winget) = tools.join().unwrap();
+        (repos, discovery.join().unwrap(), tasks.join().unwrap(), wifi, winget)
+    });
     repos.sort_by_key(|r| r.to_lowercase());
     repos.dedup_by_key(|r| r.to_lowercase());
     // Projects inside a personal folder stay on the list: the page hides them while that folder is ticked.
@@ -184,29 +283,16 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
             dn = format!("{} ({})", leaf, i);
             i += 1;
         }
-        let (bytes, partial) = measure(Path::new(&path), 1000);
         let item = new_item(&format!("proj:{}", path), "projects", &leaf, &sys::tokenize(&path), format!("files\\projects\\{}", dn));
         let inside = personal.iter().find(|p| under(&path, std::slice::from_ref(&p.1))).map(|p| p.0.clone()).unwrap_or_default();
-        res.items.push(Found { item, full: path, bytes, partial, def: true, count, gone: false, inside });
+        res.items.push(Found { item, full: path, bytes: 0, partial: false, def: true, count, gone: false, inside });
     }
 
     // ---- Settings of known programs, from the catalog ----
     out.status(tr!("scan.apps"));
-    for a in catalog() {
-        let full = sys::expand(&a.path);
-        let (bytes, partial);
-        if !a.files.is_empty() {
-            let have: Vec<u64> = a.files.iter().filter_map(|f| std::fs::metadata(Path::new(&full).join(f)).ok()).filter(|m| m.is_file()).map(|m| m.len()).collect();
-            if have.is_empty() {
-                continue;
-            }
-            bytes = have.iter().sum();
-            partial = false;
-        } else {
-            if !Path::new(&full).is_dir() {
-                continue;
-            }
-            (bytes, partial) = measure(Path::new(&full), 400);
+    for (a, full) in apps.into_iter().zip(catalog_paths) {
+        if !Path::new(&full).is_dir() || (!a.files.is_empty() && !a.files.iter().any(|p| Path::new(&full).join(p).is_file())) {
+            continue;
         }
         let is_secret = a.group == "secrets";
         let dest = if is_secret { format!("files\\secrets\\{}", a.id) } else { format!("files\\apps\\{}", a.id) };
@@ -215,30 +301,30 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
         item.files = a.files.clone();
         item.secret = is_secret || a.secret;
         item.secret_files = a.secret_files.clone();
-        res.items.push(Found { item, full, bytes, partial, def: a.default.unwrap_or(true), count: 0, gone: false, inside: String::new() });
+        res.items.push(Found { item, full, bytes: 0, partial: false, def: a.default.unwrap_or(true), count: 0, gone: false, inside: String::new() });
     }
+
+    measure_items(&mut res.items, settings);
+    res.items.extend(discovered);
 
     // ---- Lists and system things ----
     out.status(tr!("scan.system"));
     let inv = |id: &str, available: bool, def: bool, note: String| InvInfo { id: id.into(), available, def, note };
-    let winget = sys::has_tool("winget");
     res.inventory.push(inv("programs", true, true, if winget { tr!("scan.winget.yes") } else { tr!("scan.winget.no") }));
     let clis: Vec<&str> = EDITOR_CLIS.iter().copied().filter(|c| sys::has_tool(c)).collect();
     res.inventory.push(inv("extensions", !clis.is_empty(), !clis.is_empty(), clis.join(", ")));
     let pk: Vec<&str> = ["pip", "npm"].into_iter().filter(|c| sys::has_tool(c)).collect();
     res.inventory.push(inv("packages", !pk.is_empty(), !pk.is_empty(), pk.join(", ")));
-    res.inventory.push(inv("tasks", true, true, tr!("scan.count", sys::user_tasks().len())));
+    res.inventory.push(inv("tasks", true, true, tr!("scan.count", tasks)));
     let startup = sys::known_folder("Startup").unwrap_or_default();
     let sc = std::fs::read_dir(&startup).map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase() != "desktop.ini").count()).unwrap_or(0);
     res.inventory.push(inv("startup", true, true, tr!("scan.count", sc)));
     let wsl = sys::wsl_distros();
     res.inventory.push(inv("wsl", !wsl.is_empty(), !wsl.is_empty(), wsl.join(", ")));
-    let wifi = sys::run_ok("netsh", &["wlan", "show", "profiles"]);
     res.inventory.push(inv("wifi", wifi, false, tr!("scan.wifi.note")));
     res.inventory.push(inv("drivers", true, false, tr!("scan.drivers.note")));
 
     res.drives = drives;
-    let _ = KIT_FOLDER;
     res
 }
 
@@ -247,4 +333,26 @@ pub fn run(settings: Option<Settings>, out: Out) {
     let r = scan(settings.as_ref(), &out);
     out.send(Msg::Scan(Box::new(r)));
     out.send(Msg::Done(0));
+}
+
+#[test]
+fn discovery_skips_catalog_vendors_junk_and_empty_folders() {
+    let tmp = crate::testkit::Tmp::new("discovery");
+    for file in ["Vendor/User/config", "TEMP/file", "Microsoft/file", "Foo/Cache/file", "Sample/config"] {
+        crate::testkit::put(&tmp.join(file), "test");
+    }
+    std::fs::create_dir(tmp.join("Empty")).unwrap();
+    let coverage = catalog_coverage(
+        &[crate::settings::CatalogApp { files: vec![".gitconfig".into()], ..Default::default() }, Default::default()],
+        &[tmp.parent().unwrap().display().to_string(), tmp.join("vendor/User").display().to_string()],
+    );
+    let found = discover_apps(&[("APPDATA", tmp.display().to_string())], &coverage);
+    assert_eq!(found.len(), 1);
+    let f = &found[0];
+    assert_eq!(f.item.title, "Sample");
+    assert_eq!(f.item.path, r"%APPDATA%\Sample");
+    assert!(sys::expand(&f.item.path).ends_with(r"\Sample"));
+    assert_eq!(f.item.group, "discovered");
+    assert!(!f.def && !f.item.enabled);
+    assert!(f.item.dest.starts_with(r"files\apps\"));
 }

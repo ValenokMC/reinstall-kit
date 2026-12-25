@@ -72,7 +72,14 @@ fn csv(s: &str) -> String {
 }
 
 /// Table of installed programs from the registry (includes what winget does not know about).
+#[cfg(test)]
 fn installed_programs_csv() -> String {
+    programs_csv(&registry_programs())
+}
+
+type Program = (String, String, String, String);
+
+fn registry_programs() -> Vec<Program> {
     use winreg::enums::*;
     let mut rows: Vec<(String, String, String, String)> = vec![];
     for (hive, path) in [
@@ -93,11 +100,128 @@ fn installed_programs_csv() -> String {
     }
     rows.sort_by_key(|r| r.0.to_lowercase());
     rows.dedup_by_key(|r| r.0.to_lowercase());
+    rows
+}
+
+fn programs_csv(rows: &[Program]) -> String {
     let mut s = String::from("\u{feff}\"DisplayName\",\"DisplayVersion\",\"Publisher\",\"InstallLocation\"\r\n");
     for r in rows {
         s += &format!("{},{},{},{}\r\n", csv(&r.0), csv(&r.1), csv(&r.2), csv(&r.3));
     }
     s
+}
+
+fn store_programs() -> Option<Vec<Program>> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Get-AppxPackage | Where-Object {
+    !$_.IsFramework -and !$_.NonRemovable -and
+    $_.Name -notmatch '^Microsoft\.(Windows|VCLibs|UI\.|NET\.|Services\.)'
+} | ForEach-Object {
+    ConvertTo-Json -Compress -InputObject @($_.Name, [string]$_.Version, $_.Publisher, $_.PackageFamilyName)
+}"#;
+    let exe = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut child = Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x0800_0000).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).ok()?;
+        Some(text)
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(8) => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let text = reader.join().ok()??;
+    Some(text.trim_start_matches('\u{feff}').lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+}
+
+fn portable_programs(items: &[&Item], always: &[String]) -> Vec<String> {
+    use std::os::windows::fs::MetadataExt;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut names = vec![];
+    for item in items.iter().filter(|m| m.enabled && !m.secret && matches!(m.group.as_str(), "custom" | "installers")) {
+        if std::time::Instant::now() >= deadline { break; }
+        let mut patterns = item.exclude.clone();
+        patterns.extend_from_slice(always);
+        patterns.extend_from_slice(&item.secret_files);
+        let filter = crate::sync::Filter::new(&patterns);
+        let Ok(entries) = fs::read_dir(sys::item_path(item)) else { continue };
+        for e in entries.flatten() {
+            if std::time::Instant::now() >= deadline { break; }
+            let Ok(md) = e.metadata() else { continue };
+            if md.file_attributes() & 0x400 != 0 { continue; }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !item.files.is_empty() && !item.files.iter().any(|f| f.eq_ignore_ascii_case(&name)) { continue; }
+            if md.is_dir() {
+                if filter.dir_excluded(&name) || filter.excluded(&name) { continue; }
+            } else {
+                let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+                if !matches!(ext.as_str(), "exe" | "msi") || filter.excluded(&name) { continue; }
+            }
+            names.push(format!("{} / {}{}", item.title, name, if md.is_dir() { "/" } else { "" }));
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn report_text(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").replace('&', "&amp;").replace('<', "&lt;").replace('[', "\\[")
+}
+
+fn programs_report(export: &str, registry: &[Program], store: Option<&[Program]>, portable: &[String]) -> String {
+    use std::collections::{BTreeSet, HashSet};
+    let data: serde_json::Value = serde_json::from_str(export.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let ids: BTreeSet<_> = data["Sources"].as_array().into_iter().flatten()
+        .flat_map(|source| source["Packages"].as_array().into_iter().flatten())
+        .filter_map(|pkg| pkg["PackageIdentifier"].as_str()).filter(|id| !id.is_empty()).collect();
+    let normalize = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let mut known = HashSet::new();
+    let mut report = String::from("# Программы\n\n## Автоматическая установка (winget)\n\n");
+    if ids.is_empty() { report.push_str("Список winget пуст или недоступен.\n"); }
+    for id in ids {
+        report += &format!("- {}\n", report_text(id));
+        known.insert(normalize(id));
+        // Winget normally exports Publisher.Package, without a display name.
+        if let Some((_, package)) = id.split_once('.') { known.insert(normalize(package)); }
+    }
+    known.remove("");
+    report += "\n## Установить вручную (нет в winget)\n\nСопоставление по названиям приблизительное.\n";
+    for (title, rows) in [("Реестр Windows", Some(registry)), ("Microsoft Store", store)] {
+        report += &format!("\n### {title}\n\n");
+        let Some(rows) = rows else { report += "Список недоступен.\n"; continue };
+        let mut manual = BTreeSet::new();
+        for (name, version, publisher, extra) in rows {
+            let key = normalize(name);
+            if known.contains(&key) || known.contains(&(normalize(publisher) + &key))
+                || (title == "Microsoft Store" && known.contains(&normalize(extra))) { continue; }
+            let field = |s: &str| if s.is_empty() { "—".to_string() } else { report_text(s) };
+            manual.insert(format!("- {} · {} · {}\n", field(name), field(version), field(publisher)));
+        }
+        if manual.is_empty() { report += "Нет записей.\n"; }
+        for line in manual { report += &line; }
+    }
+    if !portable.is_empty() {
+        report += "\n## Портативные программы и установщики\n\n";
+        for name in portable { report += &format!("- {}\n", report_text(name)); }
+    }
+    report
 }
 
 fn safe_name(s: &str) -> String {
@@ -143,11 +267,16 @@ fn collect_inventory(s: &Settings, items: &[&Item], dir: &Path) -> Vec<String> {
     std::thread::scope(|sc| {
         let programs = inv.programs.then(|| {
             sc.spawn(|| {
+                let f = dir.join("winget-export.json");
                 if sys::has_tool("winget") {
-                    let f = dir.join("winget-export.json");
                     sys::run("winget", &["export", "-o", &f.to_string_lossy(), "--accept-source-agreements", "--disable-interactivity"]);
                 }
-                write_text(&dir.join("installed-programs.csv"), &installed_programs_csv());
+                let export = fs::read_to_string(f).unwrap_or_default();
+                let registry = registry_programs();
+                write_text(&dir.join("installed-programs.csv"), &programs_csv(&registry));
+                let store = store_programs();
+                let portable = portable_programs(items, &s.exclude_always);
+                write_text(&dir.join("programs-report.md"), &programs_report(&export, &registry, store.as_deref(), &portable));
             })
         });
         let extensions = inv.extensions.then(|| {
@@ -310,7 +439,24 @@ pub fn wsl_path(p: &str) -> Option<String> {
 }
 
 /// Puts the collected lists into this kit and adds what depends on the kit itself: WSL archives, Wi-Fi, drivers.
-fn save_inventory(s: &Settings, kit: &Path, enc: bool, may_purge: bool, collected: &Path, mut done: Vec<String>, out: &Out) {
+// Kept in memory only, never in the shared temporary inventory directory.
+#[derive(Default)]
+struct WifiExport {
+    profiles: Option<Vec<(std::ffi::OsString, Vec<u8>)>>,
+}
+
+fn read_wifi_profiles(dir: &Path) -> std::io::Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+    let mut profiles = vec![];
+    for entry in fs::read_dir(dir)? {
+        let e = entry?;
+        if e.file_type()?.is_file() && e.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) {
+            profiles.push((e.file_name(), fs::read(e.path())?));
+        }
+    }
+    Ok(profiles)
+}
+
+fn save_inventory(wifi: &mut WifiExport, s: &Settings, kit: &Path, enc: bool, may_purge: bool, collected: &Path, mut done: Vec<String>, out: &Out) {
     let dir = kit.join("inventory");
     let _ = fs::create_dir_all(&dir);
     for sub in ["tasks", "startup"] {
@@ -356,12 +502,23 @@ fn save_inventory(s: &Settings, kit: &Path, enc: bool, may_purge: bool, collecte
             let wd = dir.join("wifi");
             let _ = fs::remove_dir_all(&wd);
             let _ = fs::create_dir_all(&wd);
-            let folder = format!("folder={}", wd.to_string_lossy());
-            if sys::is_elevated() {
-                sys::run("netsh", &["wlan", "export", "profile", "key=clear", &folder]);
+            let saved = if let Some(profiles) = &wifi.profiles {
+                profiles.iter().all(|(name, data)| fs::write(wd.join(name), data).is_ok())
+            } else {
+                let folder = format!("folder={}", wd.to_string_lossy());
+                let mut args = vec!["wlan", "export", "profile", &folder];
+                if sys::is_elevated() { args.push("key=clear"); }
+                let ok = sys::run_ok("netsh", &args);
+                if ok {
+                    wifi.profiles = read_wifi_profiles(&wd).ok();
+                }
+                ok
+            };
+            if !saved {
+                out.line(tr!("upd.wifi.fail"));
+            } else if sys::is_elevated() {
                 done.push(tr!("inv.wifi"));
             } else {
-                sys::run("netsh", &["wlan", "export", "profile", &folder]);
                 out.line(tr!("upd.wifi.nopass"));
             }
         }
@@ -613,13 +770,14 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
     if auto {
         sys::background_thread();
     }
-    let inv_dir = std::env::temp_dir().join(format!("ReinstallKit-lists-{}", std::process::id()));
+    let inv_dir = std::env::temp_dir().join(format!("ReinstallKit-lists-{}-{}", std::process::id(), Local::now().format("%s%f")));
 
     let code = std::thread::scope(|sc| {
         // The lists of programs and the like are collected while the files are being copied.
         let mut collector = if dry { None } else { Some(sc.spawn(|| collect_inventory(&s, &items, &inv_dir))) };
         let mut collected: Option<Vec<String>> = None;
 
+        let mut wifi = WifiExport::default();
         for kit in &targets {
             let started = std::time::Instant::now();
             let kit_s = kit.to_string_lossy().into_owned();
@@ -763,7 +921,7 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
                 if let Some(h) = collector.take() {
                     collected = h.join().ok();
                 }
-                save_inventory(&s, kit, enc, may_purge, &inv_dir, collected.clone().unwrap_or_default(), out);
+                save_inventory(&mut wifi, &s, kit, enc, may_purge, &inv_dir, collected.clone().unwrap_or_default(), out);
             }
             step += 1;
             out.progress(step, steps, &tr!("upd.step.finish"));
@@ -829,6 +987,32 @@ fn run_inner(dry: bool, auto: bool, out: &Out) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_separates_winget_manual_store_and_portable() {
+        let export = r#"{"Sources":[{"Packages":[{"PackageIdentifier":"Vendor.MyTool"}]},{"Packages":[{"PackageIdentifier":"Store.Photo"}]}]}"#;
+        let row = |name: &str| (name.to_string(), "1.2".into(), "Vendor".into(), String::new());
+        let report = programs_report(export, &[row("My Tool"), row("Manual")], Some(&[row("Store.Photo"), row("Paint")]), &["Apps / setup.exe".into()]);
+        let (auto, manual) = report.split_once("## Установить вручную").unwrap();
+        assert!(auto.contains("Vendor.MyTool") && auto.contains("Store.Photo"));
+        assert!(!manual.contains("My Tool") && !manual.contains("Store.Photo"));
+        let (registry, rest) = manual.split_once("### Microsoft Store").unwrap();
+        assert!(registry.contains("Manual · 1.2 · Vendor"));
+        let (store, files) = rest.split_once("## Портативные").unwrap();
+        assert!(store.contains("Paint · 1.2 · Vendor") && files.contains("setup.exe"));
+        assert!(!programs_report("bad", &[], None, &[]).contains("Портативные"));
+    }
+
+    #[test]
+    fn portable_listing_is_shallow_and_filtered() {
+        let tmp = crate::testkit::Tmp::new("portable");
+        for name in ["Apps/nested.exe", "run.EXE", "setup.msi", "info.txt", "private.exe"] {
+            crate::testkit::put(&tmp.join(name), "x");
+        }
+        let item = Item { group: "custom".into(), enabled: true, title: "Tools".into(), path: tmp.display().to_string(),
+            secret_files: vec!["private.exe".into()], ..Default::default() };
+        assert_eq!(portable_programs(&[&item], &[]), ["Tools / Apps/", "Tools / run.EXE", "Tools / setup.msi"]);
+    }
 
     #[test]
     fn wsl_paths_do_not_panic() {
@@ -925,7 +1109,11 @@ mod tests {
         s.secrets_only_encrypted = true;
         let r = crate::testkit::run_job(
             |o| {
-                save_inventory(&s, &kit, false, true, &lists, vec![], &o);
+                let mut wifi = WifiExport { profiles: Some(vec![("profile.xml".into(), b"fixture".to_vec())]) };
+                let encrypted = kit.with_file_name("encrypted");
+                save_inventory(&mut wifi, &s, &encrypted, true, false, &lists, vec![], &o);
+                assert_eq!(fs::read(encrypted.join("inventory/wifi/profile.xml")).unwrap(), b"fixture");
+                save_inventory(&mut wifi, &s, &kit, false, true, &lists, vec![], &o);
                 0
             },
             |_, _| {},

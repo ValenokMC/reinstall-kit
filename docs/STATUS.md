@@ -1,14 +1,19 @@
 # Reinstall Kit — Project Status
 
-Last updated: 2026-12-11. Also see [`README.md`](../README.md) and [`README.ru.md`](../README.ru.md).
+Last updated: 2026-12-25. Also see [`README.md`](../README.md) and [`README.ru.md`](../README.ru.md).
+
+## Release v1.3.0 (2026-12-25)
+
+- Complete UI redesign from scratch under UI Canon (Variant A — Calm Windows Tool) recorded in `DESIGN.md`: replaced the 220px sidebar with top navigation tabs, flat 1px-hairline sections without heavy shadows, responsive paired summary cards (`Backup drive` + `Schedule`), full-width `Backup contents` visible at `1040×700`, and a 2×2 `Restore` grid.
+- Centralized all colors, fonts, spacing, radii, strokes, and control sizes in `src/ui/theme.rs` (zero raw literals outside `theme.rs`). Control borders use `#778394` (light) and `#727D8D` (dark), clearing 3:1 across all surfaces including `okbg`/`warnbg`/`errbg` (light Check button 3.40:1 on green verdict card).
+- Keyboard & accessibility fixes: `scroll_to_me` on Tab focus inside `ScrollArea` (verified on `820×600`), header focus-ring clearance, removed phantom Tab stop between Settings and Other kit, clean Windows UI Automation tree, and native light/dark title bar theme applied even in `--safe-gfx`.
+- Copy & UX polish: explicit "No drive selected" + primary "Choose drive" action when no destination is configured, safe-plan guidance pinned above Restore footer buttons with centered selection count, monospace paths/sizes and single missing-folder badge in Backup Contents, unified bilingual copy (`assets/lang/{en,ru}.json`, 513 matching keys).
+- Verification: `cargo test --release` passed 134 tests; `build.ps1 -Installer` builds `dist/ReinstallKit/ReinstallKit.exe` and `dist/ReinstallKit-setup.exe`. High Contrast, window geometry persistence, and clean-Windows restore drill remain open.
 
 ## Current state
 
-- **Latest release & commit:** **v1.2.0** (`5af95b4`, 2026-12-09: `Section names are things, not questions: Backup drive, Schedule, Backup contents`, preceded by `e112e8b` `Reinstall Kit 1.2.0`).
-- **What changed in 1.1.0–1.2.0 (05–09.12):**
-  - Core copy engine rewrite, dark/light/Windows themes, safe graphics mode (`--safe-gfx` / `RK_SAFE_GFX=1`), 120+ automated tests (`cargo test`).
-  - Redesigned Home summary cards (Where / When / What), renamed sections to nouns ("Backup drive", "Schedule", "Backup contents"), open browser files handled without failing backup runs, screen reader / accessibility support.
-  - v1.2.0 is built, installed locally, and published to GitHub Releases (127 automated tests passed during release session).
+- **Latest release:** **v1.3.0** (2026-12-25) — full UI Canon redesign (Variant A), built and published to GitHub Releases (`ReinstallKit.exe` + `ReinstallKit-setup.exe`).
+- **Previous release (v1.2.0, 2026-12-09):** Core copy engine rewrite, dark/light/Windows themes, safe graphics mode, open browser file handling, screen reader support.
 
 ## Where work stopped
 
@@ -16,7 +21,7 @@ Last updated: 2026-12-11. Also see [`README.md`](../README.md) and [`README.ru.m
 - **UI window checks left open after 1.2.0:**
   - Installed v1.2.0 window was not visually reopened/inspected after silent setup.
   - Native window checks still open: remembering window dimensions, second-instance launch behavior, Windows High Contrast theme, selectable/copyable captions.
-  - On the Backup Drive selection page, a selected folder card can fall below the initial scroll fold.
+  - Verify the new selection scrolling with real drives and native display scaling.
 - **Owner external-drive check (from 2026-11-19 incident):** When the foreign external drive that temporarily received `I:` copies (Nov 19–21) is reconnected by the owner, list its `ReinstallKit` / backup folders (read-only) and let the owner decide on cleanup.
 
 ## Next steps
@@ -27,4 +32,4 @@ Last updated: 2026-12-11. Also see [`README.md`](../README.md) and [`README.ru.m
 
 ## Open questions
 
-- Should any non-critical UI polish (scroll-to-selected drive, window geometry persistence) target a `1.2.1` patch or wait for restore-drill testing first?
+- Should any non-critical UI polish (window geometry persistence) target a `1.2.1` patch or wait for restore-drill testing first?

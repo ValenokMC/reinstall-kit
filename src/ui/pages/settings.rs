@@ -11,7 +11,6 @@ use eframe::egui;
 impl App {
     pub(in super::super) fn settings_page(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
-        super::head(ui, &th, &tr!("ui.nav.settings"), "");
 
         super::section(ui, &th, &tr!("ui.set.look"));
         let themes = ["auto", "light", "dark"];
@@ -46,7 +45,7 @@ impl App {
                 tr!("ui.set.glass.s")
             };
             let mut flip = false;
-            widgets::setting_row(ui, &th, widgets::I_COLOR, &tr!("ui.set.glass"), &sub, |ui| {
+            widgets::setting_row(ui, &th, widgets::I_LAYERS, &tr!("ui.set.glass"), &sub, |ui| {
                 flip = widgets::switch(ui, &th, &tr!("ui.set.glass"), want && can, can).clicked();
             });
             if flip {
@@ -76,8 +75,8 @@ impl App {
         super::section(ui, &th, &tr!("ui.set.about"));
         let mut open = false;
         let mut toggle = false;
-        widgets::card(ui, &th, 16.0, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+        widgets::card(ui, &th, sz::S16, |ui| {
+            ui.spacing_mut().item_spacing.y = sz::S8;
             ui.horizontal(|ui| {
                 widgets::text(ui, &format!("Reinstall Kit {}", env!("CARGO_PKG_VERSION")), semi(sz::BODY), th.t);
                 widgets::text(ui, &tr!("ui.set.about.s"), font(sz::BODY), th.t2);
@@ -85,7 +84,7 @@ impl App {
             widgets::para(ui, &tr!("ui.set.file"), th.t2);
             ui.add(egui::Label::new(egui::RichText::new(settings_path().display().to_string()).font(mono(sz::MONO)).color(th.t)).wrap());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = sz::S8;
                 open = widgets::small_button(ui, &th, Kind::Secondary, Some(widgets::I_FOLDER), &tr!("ui.openfolder"), true).clicked();
                 let icon = if self.about_open { widgets::I_DOWN } else { widgets::I_RIGHT };
                 toggle = widgets::small_button(ui, &th, Kind::Secondary, Some(icon), &tr!("ui.set.notinkit"), true).clicked();

@@ -7,7 +7,7 @@ use crate::scan::{Found, InvInfo, ScanResult};
 use eframe::egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
 use std::sync::atomic::AtomicUsize;
 
-const SIZES: [Vec2; 2] = [Vec2::new(980.0, 640.0), Vec2::new(1920.0, 1080.0)];
+const SIZES: [Vec2; 3] = [Vec2::new(sz::WIN_MIN_W, sz::WIN_MIN_H), Vec2::new(sz::WIN_W, sz::WIN_H), Vec2::new(1920., 1080.)];
 const LANGS: [&str; 2] = ["ru", "en"];
 
 // ---- Setup ------------------------------------------------------------------------------
@@ -49,8 +49,24 @@ fn settings(dests: &[&str]) -> Settings {
     let mut s = Settings::default();
     s.destinations = dests.iter().map(|d| Dest { path: d.to_string() }).collect();
     s.items = vec![
-        Item { id: "documents".into(), group: "personal".into(), title: "Документы".into(), path: r"%USERPROFILE%\Documents".into(), dest: r"files\documents".into(), enabled: true, ..Default::default() },
-        Item { id: "custom:C:\\Work\\Проект".into(), group: "custom".into(), title: "Проект".into(), path: r"C:\Work\Проект".into(), dest: r"files\folders\Проект".into(), enabled: true, ..Default::default() },
+        Item {
+            id: "documents".into(),
+            group: "personal".into(),
+            title: "Документы".into(),
+            path: r"%USERPROFILE%\Documents".into(),
+            dest: r"files\documents".into(),
+            enabled: true,
+            ..Default::default()
+        },
+        Item {
+            id: "custom:C:\\Work\\Проект".into(),
+            group: "custom".into(),
+            title: "Проект".into(),
+            path: r"C:\Work\Проект".into(),
+            dest: r"files\folders\Проект".into(),
+            enabled: true,
+            ..Default::default()
+        },
     ];
     s.inventory.programs = true;
     s
@@ -145,7 +161,10 @@ fn settle(ctx: &egui::Context, a: &mut App, size: Vec2) -> FullOutput {
     frame(ctx, a, size, vec![])
 }
 fn key(k: Key) -> Vec<Event> {
-    vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }, Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]
+    vec![
+        Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+    ]
 }
 fn click_at(p: Pos2) -> Vec<Event> {
     vec![
@@ -209,7 +228,13 @@ fn general_checks(out: &FullOutput, size: Vec2, what: &str) {
         if t.mono || shown.height() <= 0.0 || shown.width() <= 0.0 {
             continue;
         }
-        assert!(t.rect.max.x <= t.clip.max.x + 1.0 && t.rect.max.x <= screen.max.x + 1.0, "{what} at {size:?}: «{}» runs out to the right ({:?}, clip {:?})", t.text, t.rect, t.clip);
+        assert!(
+            t.rect.max.x <= t.clip.max.x + 1.0 && t.rect.max.x <= screen.max.x + 1.0,
+            "{what} at {size:?}: «{}» runs out to the right ({:?}, clip {:?})",
+            t.text,
+            t.rect,
+            t.clip
+        );
     }
 }
 
@@ -295,107 +320,168 @@ fn with_modal(mut a: App, m: Modal) -> App {
 
 fn screens() -> Vec<Screen> {
     vec![
-        Screen { name: "home: bad settings", make: |c| {
-            let mut a = app_with(c, Err("expected value at line 3 column 5".into()), None, std::env::temp_dir().join("x.json"));
-            a.first_frame = false;
-            a
-        }, keys: |_| vec![tr!("ui.bad.t")] },
+        Screen {
+            name: "home: bad settings",
+            make: |c| {
+                let mut a = app_with(c, Err("expected value at line 3 column 5".into()), None, std::env::temp_dir().join("x.json"));
+                a.first_frame = false;
+                a
+            },
+            keys: |_| vec![tr!("ui.bad.t")],
+        },
         Screen { name: "home: not set up", make: |c| app(c, None), keys: |_| vec![tr!("st.none.t"), tr!("main.setup.h")] },
         Screen { name: "home: checking", make: |c| app(c, Some(settings(&[r"H:\"]))), keys: |_| vec![tr!("ui.v.checking")] },
         Screen { name: "home: no places", make: |c| home_with(c, vec![]), keys: |_| vec![tr!("st.none.t")] },
-        Screen { name: "home: unmarked", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(1)), place(r"I:\", Place::Unmarked(vec![]), None)]), keys: |_| vec![tr!("ui.v.nomark.t"), tr!("ui.mark.btn")] },
+        Screen {
+            name: "home: unmarked",
+            make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(1)), place(r"I:\", Place::Unmarked(vec![]), None)]),
+            keys: |_| vec![tr!("ui.v.nomark.t"), tr!("ui.mark.btn")],
+        },
         Screen { name: "home: many", make: |c| home_with(c, vec![place(r"H:\", Place::Many(vec![r"E:\".into(), r"F:\".into()]), None)]), keys: |_| vec![tr!("ui.v.nomark.t")] },
         Screen { name: "home: all offline", make: |c| home_with(c, vec![place(r"H:\", Place::Offline, None)]), keys: |_| vec![tr!("ui.v.offline.all.t")] },
-        Screen { name: "home: one offline", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(1)), place(r"I:\", Place::Offline, None)]), keys: |_| vec![tr!("ui.v.attention"), tr!("ui.update")] },
+        Screen {
+            name: "home: one offline",
+            make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(1)), place(r"I:\", Place::Offline, None)]),
+            keys: |_| vec![tr!("ui.v.attention"), tr!("ui.update")],
+        },
         Screen { name: "home: stale", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(24 * 5))]), keys: |_| vec![tr!("st.stale.t"), tr!("ui.update")] },
         Screen { name: "home: new", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), None)]), keys: |_| vec![tr!("ui.v.new.t"), tr!("ui.update")] },
-        Screen { name: "home: last copy had errors", make: |c| {
-            let mut p = place(r"H:\", Place::Ready(r"H:\".into()), Some(2));
-            p.errors = Some("2026-12-05 13:00".into());
-            home_with(c, vec![p])
-        }, keys: |_| vec![tr!("ui.v.attention"), tr!("ui.update")] },
-        Screen { name: "home: no task in Task Scheduler", make: |c| {
-            let mut a = home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
-            a.places.as_mut().unwrap().task = Some(false);
-            a
-        }, keys: |a| {
-            // the warning is one painted line: "updated ... But there is no daily task ..."
-            let sub = a.verdict().sub;
-            assert!(sub.ends_with(&tr!("ui.v.notask")), "{sub}");
-            vec![tr!("ui.v.attention"), sub]
-        } },
-        Screen { name: "home: ok", make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2)), place(r"I:\", Place::Ready(r"I:\".into()), Some(3))]), keys: home_keys },
+        Screen {
+            name: "home: last copy had errors",
+            make: |c| {
+                let mut p = place(r"H:\", Place::Ready(r"H:\".into()), Some(2));
+                p.errors = Some("2026-12-05 13:00".into());
+                home_with(c, vec![p])
+            },
+            keys: |_| vec![tr!("ui.v.attention"), tr!("ui.update")],
+        },
+        Screen {
+            name: "home: no task in Task Scheduler",
+            make: |c| {
+                let mut a = home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
+                a.places.as_mut().unwrap().task = Some(false);
+                a
+            },
+            keys: |a| {
+                // the warning is one painted line: "updated ... But there is no daily task ..."
+                let sub = a.verdict().sub;
+                assert!(sub.ends_with(&tr!("ui.v.notask")), "{sub}");
+                vec![tr!("ui.v.attention"), sub]
+            },
+        },
+        Screen {
+            name: "home: ok",
+            make: |c| home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2)), place(r"I:\", Place::Ready(r"I:\".into()), Some(3))]),
+            keys: home_keys,
+        },
         Screen { name: "update running (steps)", make: |c| running(c, false), keys: |_| vec![tr!("ui.run.stop")] },
         Screen { name: "update running (bytes)", make: |c| running(c, true), keys: |_| vec![tr!("ui.run.stop")] },
-        Screen { name: "update stopping", make: |c| {
-            let mut a = running(c, true);
-            a.stop_job();
-            a
-        }, keys: |_| vec![tr!("ui.run.stopping")] },
+        Screen {
+            name: "update stopping",
+            make: |c| {
+                let mut a = running(c, true);
+                a.stop_job();
+                a
+            },
+            keys: |_| vec![tr!("ui.run.stopping")],
+        },
         Screen { name: "update done", make: |c| finished(c, 0), keys: |_| vec![tr!("ui.done")] },
         Screen { name: "update failed", make: |c| finished(c, 1), keys: |_| vec![tr!("ui.done")] },
         Screen { name: "update stopped", make: |c| finished(c, 4), keys: |_| vec![tr!("ui.done")] },
-        Screen { name: "check result", make: |c| {
-            let mut a = home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
-            a.start_check();
-            let tx = a.fake_tx.clone().unwrap();
-            for l in ["ПАПКИ", "  [ок]  Документы", "  [!!]  Проект: папки нет", "        проверьте путь", "АВТОМАТИКА", "  [ок]  Задача в Планировщике"] {
-                tx.send(Msg::Line(l.into())).unwrap();
-            }
-            tx.send(Msg::Done(1)).unwrap();
-            a.poll();
-            a
-        }, keys: |_| vec![tr!("ui.done")] },
+        Screen {
+            name: "check result",
+            make: |c| {
+                let mut a = home_with(c, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
+                a.start_check();
+                let tx = a.fake_tx.clone().unwrap();
+                for l in ["ПАПКИ", "  [ок]  Документы", "  [!!]  Проект: папки нет", "        проверьте путь", "АВТОМАТИКА", "  [ок]  Задача в Планировщике"]
+                {
+                    tx.send(Msg::Line(l.into())).unwrap();
+                }
+                tx.send(Msg::Done(1)).unwrap();
+                a.poll();
+                a
+            },
+            keys: |_| vec![tr!("ui.done")],
+        },
         Screen { name: "wizard 1 (where)", make: |c| wizard(c, 1), keys: |_| vec![tr!("ui.next")] },
         Screen { name: "wizard 2 (what)", make: |c| wizard(c, 2), keys: |_| vec![tr!("ui.next"), tr!("ui.back")] },
         Screen { name: "wizard 3 (when)", make: |c| wizard(c, 3), keys: |_| vec![tr!("ui.back")] },
         Screen { name: "what", make: |c| editing(c, Page::What), keys: |_| vec![tr!("wiz.what"), tr!("ui.nav.home")] },
-        Screen { name: "what (unsaved)", make: |c| {
-            let mut a = editing(c, Page::What);
-            // A real change: the days, so the bar stays whatever rows the screen has.
-            let d = a.draft.as_mut().unwrap();
-            d.days += 1;
-            a.dirty = true;
-            a
-        }, keys: |_| vec![tr!("ui.unsaved"), tr!("wiz.cancel")] },
+        Screen {
+            name: "what (unsaved)",
+            make: |c| {
+                let mut a = editing(c, Page::What);
+                // A real change: the days, so the bar stays whatever rows the screen has.
+                let d = a.draft.as_mut().unwrap();
+                d.days += 1;
+                a.dirty = true;
+                a
+            },
+            keys: |_| vec![tr!("ui.unsaved"), tr!("wiz.cancel")],
+        },
         Screen { name: "where", make: |c| editing(c, Page::Where), keys: |_| vec![tr!("wiz.where"), tr!("ui.when.enc")] },
         Screen { name: "when", make: |c| editing(c, Page::When), keys: |_| vec![tr!("ui.when.t"), tr!("ui.set.days")] },
         Screen { name: "restore", make: restore, keys: |_| vec![tr!("rst.dlg.dry"), tr!("ui.rst.real")] },
-        Screen { name: "restore dry result", make: |c| {
-            let mut a = restore(c);
-            a.start_restore(true);
-            let tx = a.fake_tx.clone().unwrap();
-            for l in ["Набор: H:\\ReinstallKit", "ПАПКИ", "  Документы → C:\\Users\\user\\Documents", "ПРОГРАММЫ", "  winget install Git.Git"] {
-                tx.send(Msg::Line(l.into())).unwrap();
-            }
-            tx.send(Msg::Done(0)).unwrap();
-            a.poll();
-            a
-        }, keys: |_| vec![tr!("ui.close")] },
+        Screen {
+            name: "restore dry result",
+            make: |c| {
+                let mut a = restore(c);
+                a.start_restore(true);
+                let tx = a.fake_tx.clone().unwrap();
+                for l in ["Набор: H:\\ReinstallKit", "ПАПКИ", "  Документы → C:\\Users\\user\\Documents", "ПРОГРАММЫ", "  winget install Git.Git"] {
+                    tx.send(Msg::Line(l.into())).unwrap();
+                }
+                tx.send(Msg::Done(0)).unwrap();
+                a.poll();
+                a
+            },
+            keys: |_| vec![tr!("ui.close")],
+        },
         Screen { name: "restore done", make: |c| restored(c, 0), keys: |_| vec![tr!("ui.rst.done"), tr!("ui.close")] },
         Screen { name: "restore with problems", make: |c| restored(c, 1), keys: |_| vec![tr!("ui.rst.done.warn")] },
         Screen { name: "restore stopped", make: |c| restored(c, 4), keys: |_| vec![tr!("ui.rst.stopped")] },
-        Screen { name: "restore running", make: |c| {
-            let mut a = restore(c);
-            a.start_restore(false);
-            a.fake_tx.clone().unwrap().send(Msg::Progress(1, 4, "Папки".into())).unwrap();
-            a
-        }, keys: |_| vec![tr!("ui.run.stop")] },
+        Screen {
+            name: "restore running",
+            make: |c| {
+                let mut a = restore(c);
+                a.start_restore(false);
+                a.fake_tx.clone().unwrap().send(Msg::Progress(1, 4, "Папки".into())).unwrap();
+                a
+            },
+            keys: |_| vec![tr!("ui.run.stop")],
+        },
         Screen { name: "kit mode", make: |c| app_with(c, Ok(None), Some(r"H:\ReinstallKit"), std::env::temp_dir().join("x.json")), keys: |_| vec![tr!("rst.dlg.dry")] },
-        Screen { name: "settings", make: |c| {
-            let mut a = home_with(c, vec![]);
-            a.go(Page::Settings);
-            a
-        }, keys: |_| vec![tr!("ui.set.auto"), tr!("ui.set.glass"), "English".into()] },
-        Screen { name: "modal: mark", make: |c| with_modal(home_with(c, vec![]), Modal::Mark { place: r"I:\".into(), info: "8 ТБ".into(), found: vec![] }), keys: |_| vec![tr!("ui.mark.do"), tr!("wiz.cancel")] },
-        Screen { name: "modal: error", make: |c| with_modal(home_with(c, vec![]), Modal::Error { title: tr!("ui.err.save.t"), text: "Access is denied. (os error 5)".into() }), keys: |_| vec![tr!("ui.ok")] },
+        Screen {
+            name: "settings",
+            make: |c| {
+                let mut a = home_with(c, vec![]);
+                a.go(Page::Settings);
+                a
+            },
+            keys: |_| vec![tr!("ui.set.auto"), tr!("ui.set.glass"), "English".into()],
+        },
+        Screen {
+            name: "modal: mark",
+            make: |c| with_modal(home_with(c, vec![]), Modal::Mark { place: r"I:\".into(), info: "8 ТБ".into(), found: vec![] }),
+            keys: |_| vec![tr!("ui.mark.do"), tr!("wiz.cancel")],
+        },
+        Screen {
+            name: "modal: error",
+            make: |c| with_modal(home_with(c, vec![]), Modal::Error { title: tr!("ui.err.save.t"), text: "Access is denied. (os error 5)".into() }),
+            keys: |_| vec![tr!("ui.ok")],
+        },
         Screen { name: "modal: restore", make: |c| with_modal(restore(c), Modal::Restore { ack: false }), keys: |_| vec![tr!("rst.dlg.real"), tr!("wiz.cancel")] },
         Screen { name: "modal: close", make: |c| with_modal(running(c, true), Modal::Close), keys: |_| vec![tr!("ui.close.keep"), tr!("ui.close.stop")] },
-        Screen { name: "toast", make: |c| {
-            let mut a = home_with(c, vec![]);
-            a.toast(tr!("ui.gfx.crash"));
-            a
-        }, keys: |_| vec![tr!("ui.gfx.crash")] },
+        Screen {
+            name: "toast",
+            make: |c| {
+                let mut a = home_with(c, vec![]);
+                a.toast(tr!("ui.gfx.crash"));
+                a
+            },
+            keys: |_| vec![tr!("ui.gfx.crash")],
+        },
     ]
 }
 
@@ -406,6 +492,7 @@ fn every_screen_renders_in_both_themes_sizes_and_languages() {
         crate::lang::init(lang);
         for sc in screens() {
             let ctx = new_ctx();
+            ctx.enable_accesskit();
             let mut a = (sc.make)(&ctx);
             for theme in ["dark", "light"] {
                 a.theme_pref = theme.into();
@@ -415,6 +502,12 @@ fn every_screen_renders_in_both_themes_sizes_and_languages() {
                     let what = format!("{} [{lang}, {theme}]", sc.name);
                     let out = settle(&ctx, &mut a, size);
                     general_checks(&out, size, &what);
+                    for (_, node) in &out.platform_output.accesskit_update.as_ref().unwrap().nodes {
+                        if matches!(node.role(), egui::accesskit::Role::Label | egui::accesskit::Role::Button | egui::accesskit::Role::CheckBox | egui::accesskit::Role::Link) {
+                            let name = node.name().unwrap_or_default();
+                            assert!(!name.trim().is_empty() && !name.chars().any(|c| matches!(c as u32, 0xe000..=0xf8ff)), "{what} {:?} {name:?}", node.role());
+                        }
+                    }
                     for k in (sc.keys)(&a) {
                         visible(&out, size, &k, &what);
                     }
@@ -670,7 +763,15 @@ fn projects_inside_a_personal_folder_follow_that_folder() {
     crate::lang::init("ru");
     let mut sc = scan();
     let mut p = sc.items[0].clone();
-    p.item = Item { id: r"proj:C:\Users\user\Documents\Code".into(), group: "projects".into(), title: "Code".into(), path: r"C:\Users\user\Documents\Code".into(), dest: r"files\projects\Code".into(), enabled: true, ..Default::default() };
+    p.item = Item {
+        id: r"proj:C:\Users\user\Documents\Code".into(),
+        group: "projects".into(),
+        title: "Code".into(),
+        path: r"C:\Users\user\Documents\Code".into(),
+        dest: r"files\projects\Code".into(),
+        enabled: true,
+        ..Default::default()
+    };
     p.full = r"C:\Users\user\Documents\Code".into();
     p.inside = "documents".into();
     sc.items.push(p);
@@ -811,4 +912,175 @@ fn places_names_and_plurals() {
     assert_eq!(plural(11, "ui.pl.day"), format!("11 {}", lang::t("ui.pl.day").split('|').nth(2).unwrap()));
     assert_eq!(cap("ок"), "Ок");
     assert!(pages::is_heading("ПАПКИ") && !pages::is_heading("  [ок]  Документы") && !pages::is_heading("Набор: H:\\"));
+}
+
+#[test]
+fn escape_leaves_editors_but_dismisses_a_dialog_first() {
+    let _l = crate::lang::test_lock();
+    for page in [Page::What, Page::When, Page::Where] {
+        let ctx = new_ctx();
+        let mut a = with_modal(editing(&ctx, page), Modal::Error { title: "Error".into(), text: "Test".into() });
+        settle(&ctx, &mut a, SIZES[0]);
+        frame(&ctx, &mut a, SIZES[0], key(Key::Escape));
+        assert!(a.modal.is_none() && a.page == page);
+        frame(&ctx, &mut a, SIZES[0], key(Key::Escape));
+        assert!(a.page == Page::Home);
+    }
+}
+
+#[test]
+fn action_references_match_labels() {
+    let _l = crate::lang::test_lock();
+    for lang in LANGS {
+        crate::lang::init(lang);
+        for (hint, action) in [
+            ("st.none.s", "main.setup.h"),
+            ("upd.notconfigured", "main.setup.h"),
+            ("upd.dest.nomark", "ui.change"),
+            ("chk.dest.nomark", "ui.change"),
+            ("ui.v.nodest", "ui.drive.choose"),
+            ("chk.task.none", "ui.v.retask"),
+            ("ui.rst.safe", "rst.dlg.dry"),
+            ("ui.mark.notyours", "wiz.cancel"),
+            ("ui.set.theme.s", "ui.set.auto"),
+            ("ui.v.errors.s", "main.check.h"),
+        ] {
+            assert!(tr!(hint).contains(&tr!(action)), "{lang} {hint} {action}");
+        }
+        for hint in ["ui.v.stale.s", "ui.v.errors.s", "upd.drivers.admin", "chk.dest.never", "ui.sum.when.off", "ui.err.task", "upd.secrets.kept", "ui.card.when.manual"] {
+            assert!(tr!(hint).contains(&tr!("ui.update")), "{lang} {hint}");
+        }
+    }
+}
+
+#[test]
+fn four_groups_fit_default_window() {
+    let _l = crate::lang::test_lock();
+    for lang in LANGS {
+        crate::lang::init(lang);
+        for mode in ["light", "dark"] {
+            let ctx = new_ctx();
+            let mut a = home_with(&ctx, vec![place(r"H:\", Place::Ready(r"H:\".into()), Some(2))]);
+            a.theme_pref = mode.into();
+            a.apply_theme();
+            a.settings.as_mut().unwrap().items = scan().items.into_iter().map(|f| f.item).collect();
+            a.last_scan = Some(scan());
+            let out = settle(&ctx, &mut a, SIZES[1]);
+            let labels = texts(&out);
+            assert!(labels.iter().filter(|t| t.text.contains("Backup (H:)") || t.text.contains(&tr!("ui.v.ok.t"))).all(|t| !t.mono));
+            let settings = a.settings.as_ref().unwrap();
+            let drive_note = visible(&out, SIZES[1], &tr!(if settings.secrets_only_encrypted { "ui.card.enc.on" } else { "ui.card.enc.off" }), mode);
+            let schedule_note = labels.iter().find(|t| t.text == tr!("ui.card.when.keep", plural(settings.keep_versions_days as usize, "ui.pl.day"))).unwrap();
+            assert_eq!(drive_note.top(), schedule_note.rect.top());
+            for group in ["personal", "editors", "secrets", "system"] {
+                visible(&out, SIZES[1], &tr!(&format!("grp.{group}")), mode);
+            }
+        }
+    }
+}
+
+#[test]
+fn destination_reveal_is_consumed_on_the_first_loaded_frame() {
+    let _l = crate::lang::test_lock();
+    let ctx = new_ctx();
+    let mut a = editing(&ctx, Page::Where);
+    a.draft.as_mut().unwrap().dest1.clear();
+    settle(&ctx, &mut a, SIZES[0]);
+    assert!(!a.reveal_destination);
+    a.go(Page::Home);
+    a.go(Page::Where);
+    assert!(a.reveal_destination);
+    a.draft.as_mut().unwrap().dest1 = r"Z:\Archive".into();
+    a.places.as_mut().unwrap().drives = ('C'..='T').map(|l| drive(&format!("{l}:\\"), "Backup")).collect();
+    let out = settle(&ctx, &mut a, SIZES[0]);
+    assert!(!a.reveal_destination);
+    visible(&out, SIZES[0], r"Z:\Archive", "custom destination below the fold");
+}
+
+#[test]
+fn restore_grid_and_contents_toolbar_fit_both_window_sizes() {
+    let _l = crate::lang::test_lock();
+    for lang in LANGS {
+        crate::lang::init(lang);
+        for size in &SIZES[..2] {
+            let ctx = new_ctx();
+            let mut a = restore(&ctx);
+            let out = settle(&ctx, &mut a, *size);
+            visible(&out, *size, &tr!("ui.rst.safe"), "restore footer");
+            let [files, programs, system, extra] = ["mine", "programs", "system", "extra"].map(|key| visible(&out, *size, &tr!(&format!("ui.rst.g.{key}")), "restore grid"));
+            assert_eq!(files.top(), programs.top());
+            assert_eq!(system.top(), extra.top());
+            assert_eq!(files.left(), system.left());
+            assert_eq!(programs.left(), extra.left());
+            assert!(files.right() < programs.left() && files.bottom() < system.top());
+            assert!(!ctx.style().spacing.scroll.floating);
+            let mut a = editing(&ctx, Page::What);
+            let out = settle(&ctx, &mut a, *size);
+            let presets = visible(&out, *size, &tr!("ui.what.rec"), "presets");
+            let rescan = visible(&out, *size, &tr!("ui.rescan"), "rescan");
+            assert_eq!(presets.center().y, rescan.center().y);
+            let parent = visible(&out, *size, &tr!("grp.personal"), "group");
+            let child = visible(&out, *size, &tr!("item.documents"), "child");
+            assert!(child.left() >= parent.left());
+        }
+    }
+}
+
+#[test]
+fn restore_tab_reveals_focused_steps() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let ctx = new_ctx();
+    ctx.enable_accesskit();
+    let size = SIZES[0];
+    let mut a = restore(&ctx);
+    settle(&ctx, &mut a, size);
+    let mut startup = false;
+    for i in 0..16 {
+        frame(&ctx, &mut a, size, key(Key::Tab));
+        for _ in 0..30 {
+            frame(&ctx, &mut a, size, vec![]);
+        }
+        let out = frame(&ctx, &mut a, size, vec![]);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let node = &tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap().1;
+        let name = node.name().unwrap_or_default();
+        if i == 2 {
+            assert_eq!(name, tr!("ui.nav.settings"));
+        }
+        if i == 3 {
+            assert_eq!(name, tr!("ui.rst.other"));
+        }
+        for step in ["startup", "drivers"] {
+            let title = tr!(&format!("ui.rst.step.{step}"));
+            if name.starts_with(&title) {
+                visible(&out, size, &title, "Tab focus");
+                let clip = texts(&out).into_iter().find(|t| t.text == title).unwrap().clip;
+                let focused = ctx.memory(|m| m.focused()).unwrap();
+                let rect = ctx.read_response(focused).unwrap().rect;
+                assert!(clip.contains_rect(rect), "{title}: {rect:?} outside {clip:?}");
+                if step == "drivers" {
+                    assert!(startup);
+                    return;
+                }
+                startup = true;
+            }
+        }
+    }
+    panic!("Tab did not reach Drivers");
+}
+
+#[test]
+fn empty_destinations_offer_drive_selection() {
+    let _l = crate::lang::test_lock();
+    crate::lang::init("ru");
+    let ctx = new_ctx();
+    let mut a = home_with(&ctx, vec![]);
+    let size = SIZES[1];
+    let out = settle(&ctx, &mut a, size);
+    visible(&out, size, &tr!("ui.drive.none"), "empty drive");
+    assert!(!texts(&out).iter().any(|t| t.text == tr!("ui.update")));
+    let choose = visible(&out, size, &tr!("ui.drive.choose"), "primary action");
+    frame(&ctx, &mut a, size, click_at(choose.center()));
+    assert!(a.page == Page::Where && a.job.is_none());
 }

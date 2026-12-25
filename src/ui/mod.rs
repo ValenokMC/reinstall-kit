@@ -22,9 +22,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use theme::{Theme, Tone};
@@ -211,6 +211,7 @@ pub struct App {
     theme_checked: Instant,
     page: Page,
     wizard: Option<u8>,
+    reveal_destination: bool,
     places: Option<Places>,
     places_rx: Option<Receiver<Places>>,
     places_at: Instant,
@@ -333,8 +334,8 @@ pub fn run(args: Vec<String>) {
     }
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Reinstall Kit")
-        .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([980.0, 640.0])
+        .with_inner_size([sz::WIN_W, sz::WIN_H])
+        .with_min_inner_size([sz::WIN_MIN_W, sz::WIN_MIN_H])
         .with_transparent(gfx.glass);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")) {
         vp = vp.with_icon(icon);
@@ -384,13 +385,10 @@ fn place_name(path: &str, drive: Option<&sys::Drive>) -> String {
     }
 }
 
-fn row_sub(full: &str, files: &[String], count: usize, gone: bool) -> String {
+fn row_sub(full: &str, files: &[String], count: usize) -> String {
     let mut parts = vec![if files.is_empty() { full.to_string() } else { format!("{}  ·  {}", full, tr!("ui.only", files.join(", "))) }];
     if count > 1 {
         parts.push(tr!("wiz.projects.count", count));
-    }
-    if gone {
-        parts.push(tr!("wiz.notfound"));
     }
     parts.join("  ·  ")
 }
@@ -410,7 +408,7 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
         rows.push(Row {
             group: f.item.group.clone(),
             title: item_title(&item),
-            sub: row_sub(&f.full, &item.files, f.count, false),
+            sub: row_sub(&f.full, &item.files, f.count),
             on: if first { f.def } else { saved.is_some() || (parent_on && f.def) },
             def: f.def,
             enabled: true,
@@ -431,7 +429,7 @@ fn build_rows(scan: &ScanResult, settings: Option<&Settings>) -> Vec<Row> {
             rows.push(Row {
                 group: "custom".into(),
                 title: item_title(it),
-                sub: row_sub(&full, &it.files, 0, gone),
+                sub: row_sub(&full, &it.files, 0),
                 on: true,
                 def: true,
                 enabled: true,
@@ -528,6 +526,7 @@ impl App {
             theme_checked: Instant::now(),
             page: Page::Home,
             wizard: None,
+            reveal_destination: true,
             places: None,
             places_rx: None,
             places_at: Instant::now(),
@@ -575,8 +574,8 @@ impl App {
         self.th = if dark { Theme::dark() } else { Theme::light() };
         theme::apply(&self.ctx, &self.th);
         // Window effects are set here only: at the start and when the theme really changes.
-        if let Some(h) = self.hwnd.filter(|_| !self.gfx.safe) {
-            self.glass = sys::set_window_theme(h, dark, self.gfx.glass, self.transparency);
+        if let Some(h) = self.hwnd {
+            self.glass = sys::set_window_theme(h, dark, self.gfx.glass && !self.gfx.safe, self.transparency);
         }
     }
     /// Follows the Windows theme and the transparency switch while the window is open.
@@ -836,11 +835,12 @@ impl App {
             n += 1;
         }
         let title = if installers { format!("{}: {}", tr!("item.installers"), leaf) } else { leaf };
-        let item = Item { id, group: "custom".into(), title: title.clone(), path: sys::tokenize(&path), dest: format!("files\\folders\\{}", dn), enabled: true, ..Default::default() };
+        let item =
+            Item { id, group: "custom".into(), title: title.clone(), path: sys::tokenize(&path), dest: format!("files\\folders\\{}", dn), enabled: true, ..Default::default() };
         d.rows.push(Row {
             group: "custom".into(),
             title,
-            sub: row_sub(&path, &[], 0, false),
+            sub: row_sub(&path, &[], 0),
             on: true,
             def: true,
             enabled: true,
@@ -981,10 +981,17 @@ impl App {
         s.schedule.enabled = d.schedule;
         s.keep_versions_days = d.days;
         if d.ready {
-            s.items = d.rows.iter().enumerate().filter(|(i, r)| r.on && !covered(&d.rows, *i)).filter_map(|(_, r)| r.item.clone()).map(|mut i| {
-                i.enabled = true;
-                i
-            }).collect();
+            s.items = d
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| r.on && !covered(&d.rows, *i))
+                .filter_map(|(_, r)| r.item.clone())
+                .map(|mut i| {
+                    i.enabled = true;
+                    i
+                })
+                .collect();
             for r in d.rows.iter().filter(|r| r.inv_id.is_some()) {
                 s.inventory.set(r.inv_id.as_deref().unwrap_or_default(), r.on);
             }
@@ -1063,6 +1070,7 @@ impl App {
         self.toast = Some((t, Instant::now()));
     }
     fn go(&mut self, p: Page) {
+        self.reveal_destination = p == Page::Where;
         self.page = p;
         if p.of_home() {
             self.ensure_draft();
@@ -1110,7 +1118,7 @@ impl App {
     // ---- Frame -----------------------------------------------------------------------------
     fn nav(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = sz::S2;
         let home_busy = self.job.as_ref().map(|j| j.kind.on_home()).unwrap_or(false);
         let rst_busy = self.job.as_ref().map(|j| !j.kind.on_home()).unwrap_or(false);
         let mark = match self.verdict().tone {
@@ -1118,10 +1126,7 @@ impl App {
             Tone::Err => Some(Tone::Err),
             _ => None,
         };
-        let items = [
-            (Page::Home, widgets::I_HOME, tr!("ui.nav.home"), mark, home_busy),
-            (Page::Restore, widgets::I_RESTORE, tr!("ui.nav.restore"), None, rst_busy),
-        ];
+        let items = [(Page::Home, widgets::I_HOME, tr!("ui.nav.home"), mark, home_busy), (Page::Restore, widgets::I_RESTORE, tr!("ui.nav.restore"), None, rst_busy)];
         for (p, icon, label, mark, busy) in items {
             // What / Where / When are pages of Home.
             let on = self.page == p || (p == Page::Home && self.page.of_home());
@@ -1129,7 +1134,7 @@ impl App {
                 self.go(p);
             }
         }
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::nav_item(ui, &th, widgets::I_GEAR, &tr!("ui.nav.settings"), self.page == Page::Settings, None, false).clicked() {
                 self.go(Page::Settings);
             }
@@ -1172,7 +1177,7 @@ impl App {
                 let bs = [modal::btn(Kind::Secondary, tr!("wiz.cancel")), modal::btn(Kind::Primary, tr!("ui.mark.do"))];
                 let name = place_name(place, self.drive_of(place));
                 let r = modal::show(ctx, &th, &tr!("ui.mark.t"), fresh, 0, &bs, |ui| {
-                    widgets::card(ui, &th, 14.0, |ui| {
+                    widgets::card(ui, &th, sz::S16, |ui| {
                         ui.horizontal(|ui| {
                             widgets::glyph(ui, widgets::I_DISK, theme::icons(sz::ICON_LG), th.t2);
                             ui.vertical(|ui| {
@@ -1239,7 +1244,7 @@ impl App {
                     }
                     for l in lines {
                         ui.horizontal_top(|ui| {
-                            widgets::text(ui, "•", theme::font(sz::BODY), th.t);
+                            widgets::glyph(ui, '•', theme::font(sz::BODY), th.t);
                             widgets::para(ui, &l, th.t);
                         });
                     }
@@ -1290,13 +1295,13 @@ fn fmt_total(b: u64) -> String {
 /// Content column: at most `max` wide, in the middle.
 fn column(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui)) {
     let w = ui.available_width();
-    let cw = (w - 64.0).min(max).max(200.0);
+    let cw = (w - sz::S24 * 2.0).min(max).max(sz::COLUMN_MIN);
     let side = ((w - cw) / 2.0).max(0.0);
     ui.horizontal_top(|ui| {
         ui.add_space(side);
         ui.vertical(|ui| {
             ui.set_width(cw);
-            ui.spacing_mut().item_spacing.y = 16.0;
+            ui.spacing_mut().item_spacing.y = sz::S16;
             add(ui);
         });
     });
@@ -1368,39 +1373,58 @@ impl App {
         let enabled = self.modal.is_none();
         let bare = self.own_kit.is_some() || self.wizard.is_some();
         if !bare {
-            egui::SidePanel::left("nav")
-                .resizable(false)
-                .exact_width(220.0)
+            if enabled && self.page.of_home() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.go(Page::Home);
+            }
+            egui::TopBottomPanel::top("nav")
+                .exact_height(sz::NAV_H)
                 .show_separator_line(false)
-                .frame(egui::Frame::none().inner_margin(Margin { left: 8.0, right: 8.0, top: 6.0, bottom: 12.0 }))
+                .frame(egui::Frame::none().fill(th.card).inner_margin(Margin::symmetric(sz::S24, sz::ZERO)))
                 .show(ctx, |ui| {
-                    ui.add_enabled_ui(enabled, |ui| self.nav(ui));
+                    let rect = ui.max_rect();
+                    ui.painter().hline(rect.x_range().expand(sz::S24), rect.bottom(), Stroke::new(sz::STROKE_HAIRLINE, th.gs));
+                    ui.add_enabled_ui(enabled, |ui| ui.horizontal_centered(|ui| self.nav(ui)));
                 });
         }
         if self.dirty && self.wizard.is_none() && self.draft.as_ref().is_some_and(|d| d.unchanged()) {
             self.dirty = false;
         }
         let restore_bar = self.wizard.is_none() && self.page == Page::Restore;
+        let mut restore_actions = None;
         if self.wizard.is_some() || restore_bar || (self.dirty && (self.page == Page::Home || self.page.of_home())) {
-            egui::TopBottomPanel::bottom("foot")
-                .show_separator_line(false)
-                .frame(egui::Frame::none().fill(th.footbg).inner_margin(Margin::symmetric(32.0, 12.0)))
-                .show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("foot").show_separator_line(false).frame(egui::Frame::none().fill(th.footbg).inner_margin(Margin::symmetric(sz::S24, sz::S12))).show(
+                ctx,
+                |ui| {
                     let r = ui.max_rect();
-                    ui.painter().hline(r.x_range().expand(32.0), r.top() - 12.0, Stroke::new(1.0_f32, th.gs));
-                    ui.add_enabled_ui(enabled, |ui| if restore_bar { self.restore_footer(ui) } else { self.footer(ui) });
-                });
+                    ui.painter().hline(r.x_range().expand(sz::S24), r.top() - sz::S12, Stroke::new(sz::STROKE_HAIRLINE, th.gs));
+                    if restore_bar {
+                        widgets::para(ui, &tr!("ui.rst.safe"), th.t2);
+                        // Reserve space now, register the buttons after the steps in Tab order.
+                        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), sz::BTN_H));
+                        restore_actions = Some(ui.new_child(egui::UiBuilder::new().max_rect(rect)));
+                    } else {
+                        ui.add_enabled_ui(enabled, |ui| self.footer(ui));
+                    }
+                },
+            );
         }
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                egui::ScrollArea::vertical().id_salt((self.page, self.wizard)).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(if bare { 24.0 } else { 12.0 });
-                    let max = if self.own_kit.is_some() || self.page == Page::Settings { 860.0 } else { 1100.0 };
+                // egui's drag surface is a focusable widget. Keep it for touch scrolling only.
+                egui::ScrollArea::vertical().drag_to_scroll(ui.input(|i| i.any_touches())).id_salt((self.page, self.wizard)).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space(sz::S20);
+                    let max = sz::CONTENT_MAX_W;
                     column(ui, max, |ui| self.body(ui));
-                    ui.add_space(32.0);
+                    ui.add_space(sz::S24);
                 });
             });
         });
+        if let Some(mut ui) = restore_actions {
+            if !enabled {
+                ui.disable();
+            }
+            self.restore_footer(&mut ui);
+        }
         self.draw_modal(ctx);
         if let Some((t, at)) = &self.toast {
             // A long notice stays longer.

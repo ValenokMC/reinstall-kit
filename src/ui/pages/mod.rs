@@ -16,7 +16,7 @@ use eframe::egui::{self, Margin, Rounding, Stroke};
 /// The big title of a page and the grey line under it.
 pub fn head(ui: &mut egui::Ui, th: &Theme, title: &str, sub: &str) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = sz::S4;
         widgets::text(ui, title, semi(sz::H1), th.t);
         if !sub.is_empty() {
             widgets::para(ui, sub, th.t2);
@@ -26,7 +26,7 @@ pub fn head(ui: &mut egui::Ui, th: &Theme, title: &str, sub: &str) {
 
 /// A heading inside a page.
 pub fn section(ui: &mut egui::Ui, th: &Theme, title: &str) {
-    ui.add_space(4.0);
+    ui.add_space(sz::S4);
     widgets::text(ui, title, semi(sz::LEAD), th.t);
 }
 
@@ -67,7 +67,7 @@ impl App {
         } else {
             None
         };
-        widgets::progress(ui, &th, frac, 8.0);
+        widgets::progress(ui, &th, frac, sz::S8);
         if total > 0 {
             let (left, right) = speed_line(done, total, job.bytes_from);
             ui.horizontal(|ui| {
@@ -94,7 +94,7 @@ impl App {
             self.details = !open;
         }
         if self.details {
-            self.log_view(ui, 280.0);
+            self.log_view(ui, sz::REPORT_H);
             if self.job.is_some() {
                 self.copy_button(ui);
             }
@@ -103,13 +103,17 @@ impl App {
 
     pub(super) fn log_view(&mut self, ui: &mut egui::Ui, h: f32) {
         let th = self.th;
-        egui::Frame::none().fill(th.logbg).stroke(Stroke::new(1.0_f32, th.gs)).rounding(Rounding::same(sz::R_CONTROL)).inner_margin(Margin::same(12.0)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::ScrollArea::both().max_height(h).auto_shrink([false, true]).stick_to_bottom(self.job.is_some()).show(ui, |ui| {
-                let mut text = self.log.as_str();
-                ui.add(egui::TextEdit::multiline(&mut text).font(mono(sz::MONO)).text_color(th.t).frame(false).desired_width(f32::INFINITY).desired_rows(1));
-            });
-        });
+        egui::Frame::none().fill(th.logbg).stroke(Stroke::new(sz::STROKE_HAIRLINE, th.gs)).rounding(Rounding::same(sz::R_CONTROL)).inner_margin(Margin::same(sz::S12)).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::both().max_height(h).auto_shrink([false, true]).stick_to_bottom(self.job.is_some()).show(ui, |ui| {
+                    ui.style_mut().interaction.selectable_labels = true;
+                    let mut text = self.log.as_str();
+                    ui.add(egui::TextEdit::multiline(&mut text).font(mono(sz::MONO)).text_color(th.t).frame(false).desired_width(f32::INFINITY).desired_rows(1));
+                });
+            },
+        );
     }
 
     fn copy_button(&mut self, ui: &mut egui::Ui) {

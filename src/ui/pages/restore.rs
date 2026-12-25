@@ -1,6 +1,6 @@
 //! Restore: which kit, what to bring back, "Only show" first, the real thing behind a confirmation.
 use super::super::theme::sz;
-use super::super::theme::{font, mono, semi, Tone};
+use super::super::theme::{font, mono, semi};
 use super::super::widgets::{self, Kind, Lead, Row};
 use super::super::{place_name, when, App, JobKind, Modal};
 use crate::{restore, tr};
@@ -13,6 +13,7 @@ const GROUPS: [(&str, &[usize]); 4] = [("ui.rst.g.mine", &[0, 1, 2]), ("ui.rst.g
 impl App {
     pub(in super::super) fn restore_page(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
+        ui.spacing_mut().item_spacing.y = sz::S8;
         let kit = self.kit();
         if self.own_kit.is_some() {
             let k = kit.clone().unwrap_or_default();
@@ -31,49 +32,41 @@ impl App {
         let running = self.job.as_ref().map(|j| !j.kind.on_home()).unwrap_or(false);
         let finished = self.done.as_ref().map(|d| !d.kind.on_home()).unwrap_or(false);
         if running {
-            widgets::glass(ui, &th, 16.0, 20.0, |ui| {
-                ui.spacing_mut().item_spacing.y = 12.0;
+            widgets::card(ui, &th, sz::S20, |ui| {
+                ui.spacing_mut().item_spacing.y = sz::S12;
                 ui.horizontal(|ui| {
-                    widgets::spinner(ui, 18.0, th.acc);
+                    widgets::spinner(ui, sz::ICON, th.acc);
                     let t = if self.job.as_ref().map(|j| j.kind == JobKind::RestoreDry).unwrap_or(false) { tr!("ui.rst.run.dry") } else { tr!("ui.rst.run") };
                     widgets::text(ui, &t, semi(sz::LEAD), th.t);
                 });
                 self.run_block(ui);
-                self.log_view(ui, 260.0);
+                self.log_view(ui, sz::RESTORE_LOG_H);
             });
         } else if finished {
             self.restore_result(ui);
         }
         // Steps.
-        let (cols, w) = widgets::columns(ui.available_width(), 300.0, 12.0, GROUPS.len());
-        for chunk in GROUPS.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                for (h, steps) in chunk {
-                    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(w);
-                        widgets::glass(ui, &th, 16.0, 16.0, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            widgets::text(ui, &tr!(h), semi(sz::LEAD), th.t);
-                            ui.add_space(4.0);
-                            for &i in steps.iter() {
-                                let title = tr!(&format!("ui.rst.step.{}", restore::STEPS[i]));
-                                let sub = tr!(&format!("ui.rst.step.{}.s", restore::STEPS[i]));
-                                let mut r = Row::new(&title, &sub);
-                                r.lead = Lead::Check(self.rst_on[i].into());
-                                r.clickable = !busy;
-                                r.enabled = !busy;
-                                r.wrap = true;
-                                if widgets::row(ui, &th, r).clicked() {
-                                    self.rst_on[i] = !self.rst_on[i];
-                                }
-                            }
-                        });
-                    });
+        for pair in GROUPS.chunks_exact(2) {
+            widgets::paired_cards(ui, &th, sz::S12, |left, right| {
+                for (ui, &(h, steps)) in [left, right].into_iter().zip(pair) {
+                    ui.spacing_mut().item_spacing.y = sz::S2;
+                    widgets::text(ui, &tr!(h), semi(sz::LEAD), th.t);
+                    ui.add_space(sz::S4);
+                    for &i in steps.iter() {
+                        let title = tr!(&format!("ui.rst.step.{}", restore::STEPS[i]));
+                        let sub = tr!(&format!("ui.rst.step.{}.s", restore::STEPS[i]));
+                        let mut r = Row::new(&title, &sub);
+                        r.lead = Lead::Check(self.rst_on[i].into());
+                        r.clickable = !busy;
+                        r.enabled = !busy;
+                        r.wrap = true;
+                        if widgets::row(ui, &th, r).clicked() {
+                            self.rst_on[i] = !self.rst_on[i];
+                        }
+                    }
                 }
             });
         }
-        widgets::banner(ui, &th, Tone::Acc, &tr!("ui.rst.safe"));
         if self.own_kit.is_some() {
             widgets::para(ui, &tr!("ui.rst.kit.note"), th.t2);
         }
@@ -84,11 +77,11 @@ impl App {
         let th = self.th;
         let n = self.rst_on.iter().filter(|b| **b).count();
         let can = self.kit().is_some() && n > 0 && self.job.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             widgets::text(ui, &tr!("ui.rst.count", n, restore::STEPS.len()), font(sz::BODY), th.t2);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if widgets::button(ui, &th, Kind::Primary, Some(widgets::I_VIEW), &tr!("rst.dlg.dry"), can).clicked() {
+                ui.spacing_mut().item_spacing.x = sz::S8;
+                if widgets::button(ui, &th, Kind::Primary, Some(widgets::I_LIST), &tr!("rst.dlg.dry"), can).clicked() {
                     self.start_restore(true);
                 }
                 if widgets::button(ui, &th, Kind::DangerOutline, None, &tr!("ui.rst.real"), can).clicked() {
@@ -101,9 +94,9 @@ impl App {
     fn kit_card(&mut self, ui: &mut egui::Ui, kit: Option<&str>) {
         let th = self.th;
         let mut pick = false;
-        widgets::card(ui, &th, 4.0, |ui| {
+        widgets::card(ui, &th, sz::S4, |ui| {
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 150.0;
+                let w = ui.available_width() - sz::VALUE_W;
                 let (title, sub) = match kit {
                     Some(k) => {
                         let place = Path::new(k).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -121,7 +114,7 @@ impl App {
                     widgets::row(ui, &th, r);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(8.0);
+                    ui.add_space(sz::S8);
                     if widgets::small_button(ui, &th, Kind::Secondary, None, &tr!("ui.rst.other"), self.job.is_none()).clicked() {
                         pick = true;
                     }
@@ -140,8 +133,8 @@ impl App {
         let (dry, code) = (d.kind == JobKind::RestoreDry, d.code);
         let sums = self.summary_lines();
         let mut close = false;
-        widgets::glass(ui, &th, 16.0, 20.0, |ui| {
-            ui.spacing_mut().item_spacing.y = 12.0;
+        widgets::card(ui, &th, sz::S20, |ui| {
+            ui.spacing_mut().item_spacing.y = sz::S12;
             ui.horizontal_top(|ui| {
                 let (title, sub) = if dry {
                     (tr!("ui.rst.plan"), tr!("ui.rst.plan.s"))
@@ -153,7 +146,7 @@ impl App {
                     (tr!("ui.rst.done.warn"), sums.join("\n"))
                 };
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = sz::S2;
                     widgets::text(ui, &title, semi(sz::LEAD), th.t);
                     widgets::para(ui, &sub, th.t2);
                 });
@@ -161,7 +154,7 @@ impl App {
             if dry {
                 // The page itself scrolls, so the plan is laid out in full.
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = sz::S2;
                     let total = tr!("upd.total");
                     for l in self.log.lines() {
                         let t = l.trim();
@@ -169,23 +162,23 @@ impl App {
                             continue;
                         }
                         if super::is_heading(l) {
-                            ui.add_space(8.0);
+                            ui.add_space(sz::S8);
                             widgets::text(ui, &super::super::cap(&t.to_lowercase()), semi(sz::BODY), th.t);
                         } else if !l.starts_with(' ') {
                             ui.add(egui::Label::new(egui::RichText::new(t).font(font(sz::BODY)).color(th.t2)).wrap());
                         } else {
                             ui.horizontal_top(|ui| {
-                                ui.add_space(12.0);
+                                ui.add_space(sz::S12);
                                 ui.add(egui::Label::new(egui::RichText::new(t).font(mono(sz::MONO)).color(th.t)).wrap());
                             });
                         }
                     }
                 });
             } else {
-                self.log_view(ui, 260.0);
+                self.log_view(ui, sz::RESTORE_LOG_H);
             }
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = sz::S8;
                 self.copy_button(ui);
                 if widgets::small_button(ui, &th, Kind::Secondary, None, &tr!("ui.close"), true).clicked() {
                     close = true;

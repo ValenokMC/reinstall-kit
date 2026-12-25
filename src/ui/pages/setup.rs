@@ -15,7 +15,13 @@ const DAYS: [u32; 7] = [7, 14, 30, 60, 90, 180, 365];
 /// in between also works.
 pub(in super::super) fn step_days(days: u32, step: i32) -> u32 {
     let i = DAYS.iter().position(|d| *d >= days).unwrap_or(DAYS.len() - 1) as i32;
-    let j = if step < 0 { i - 1 } else if DAYS[i as usize] == days { i + 1 } else { i };
+    let j = if step < 0 {
+        i - 1
+    } else if DAYS[i as usize] == days {
+        i + 1
+    } else {
+        i
+    };
     DAYS[j.clamp(0, DAYS.len() as i32 - 1) as usize]
 }
 
@@ -55,12 +61,6 @@ impl App {
     pub(in super::super) fn what_page(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
         super::head(ui, &th, &tr!("wiz.what"), &tr!("ui.what.s"));
-        if self.draft.as_ref().map(|d| d.ready).unwrap_or(false)
-            && self.scan_rx.is_none()
-            && widgets::button(ui, &th, Kind::Link, Some(widgets::I_SYNC), &tr!("ui.rescan"), true).clicked()
-        {
-            self.rescan();
-        }
         self.what_body(ui);
     }
     pub(in super::super) fn where_page(&mut self, ui: &mut egui::Ui) {
@@ -87,10 +87,11 @@ impl App {
         let names = [tr!("ui.nav.where"), tr!("ui.nav.what"), tr!("ui.nav.when")];
         // The steps on the right take as much room as their names need (circles 24, joins 20, gaps 8),
         // so a longer name never slides under the heading on the left.
-        let steps_w: f32 = ui.fonts(|f| names.iter().map(|n| f.layout_no_wrap(n.clone(), semi(sz::BODY), th.t).size().x).sum::<f32>()) + 3.0 * 24.0 + 2.0 * 20.0 + 6.0 * 8.0 + 24.0;
+        let steps_w: f32 =
+            ui.fonts(|f| names.iter().map(|n| f.layout_no_wrap(n.clone(), semi(sz::BODY), th.t).size().x).sum::<f32>()) + 3.0 * sz::S24 + 2.0 * sz::S20 + 6.0 * sz::S8 + sz::S24;
         ui.horizontal_top(|ui| {
             let w = ui.available_width();
-            ui.allocate_ui_with_layout(egui::vec2((w - steps_w).max(300.0), 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2((w - steps_w).max(sz::ROW_MIN), 0.0), Layout::top_down(Align::Min), |ui| {
                 if step == 1 {
                     super::head(ui, &th, &tr!("ui.wiz.hello"), &tr!("ui.wiz.hello.s"));
                 } else {
@@ -98,22 +99,28 @@ impl App {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                ui.add_space(4.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(sz::S4);
+                ui.spacing_mut().item_spacing.x = sz::S8;
                 for (i, n) in names.iter().enumerate().rev() {
                     let k = i as u8 + 1;
-                    let (fg, bg) = if k == step { (th.onacc, th.acc) } else if k < step { (th.ok, th.okbg) } else { (th.t2, th.ctl) };
+                    let (fg, bg) = if k == step {
+                        (th.onacc, th.acc)
+                    } else if k < step {
+                        (th.ok, th.okbg)
+                    } else {
+                        (th.t2, th.ctl)
+                    };
                     widgets::text(ui, n, if k == step { semi(sz::BODY) } else { font(sz::BODY) }, if k == step { th.t } else { th.t2 });
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 12.0, bg);
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(sz::S24, sz::S24), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), sz::S12, bg);
                     if k < step {
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, widgets::I_CHECK, super::super::theme::icons(sz::ICON_XS), fg);
                     } else {
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, k.to_string(), semi(sz::SMALL), fg);
                     }
                     if i > 0 {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
-                        ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0_f32, th.gs));
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(sz::S20, sz::S24), egui::Sense::hover());
+                        ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(sz::STROKE_HAIRLINE, th.gs));
                     }
                 }
             });
@@ -124,7 +131,7 @@ impl App {
             _ => (tr!("ui.when.t"), tr!("ui.wiz.when.s")),
         };
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing.y = sz::S4;
             widgets::text(ui, &t, semi(sz::H2), th.t);
             if !s.is_empty() {
                 widgets::para(ui, &s, th.t2);
@@ -144,7 +151,7 @@ impl App {
         let save_label = if checking { tr!("ui.saving") } else { tr!("wiz.save") };
         let can_save = !checking && self.settings_err.is_none();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = sz::S8;
             if let Some(step) = self.wizard {
                 let dest1 = self.draft.as_ref().map(|d| d.dest1.trim().to_string()).unwrap_or_default();
                 let left = match step {
@@ -195,7 +202,7 @@ impl App {
         widgets::para(ui, &tr!("ui.where.hint", crate::settings::KIT_FOLDER), th.t2);
         let Some(p) = &self.places else {
             ui.horizontal(|ui| {
-                widgets::spinner(ui, 16.0, th.acc);
+                widgets::spinner(ui, sz::S16, th.acc);
                 widgets::text(ui, &tr!("ui.where.looking"), font(sz::BODY), th.t2);
             });
             return;
@@ -203,6 +210,7 @@ impl App {
         let drives = p.drives.clone();
         let marked = p.marked.clone();
         self.disk_grid(ui, 1, &drives, &marked);
+        self.reveal_destination = false;
         let show2 = self.draft.as_ref().map(|d| d.show2 || !d.dest2.trim().is_empty()).unwrap_or(false);
         if show2 {
             ui.horizontal(|ui| {
@@ -281,26 +289,24 @@ impl App {
                     None
                 };
                 let used = if dr.total > 0 { Some(1.0 - dr.free as f32 / dr.total as f32) } else { None };
-                let card = DiskCard {
-                    title: place_name(&dr.root, Some(dr)),
-                    sub: tr!("ui.disk.free", lang::fmt_size(dr.free), lang::fmt_size(dr.total)),
-                    used,
-                    chips,
-                    note,
-                };
+                let card = DiskCard { title: place_name(&dr.root, Some(dr)), sub: tr!("ui.disk.free", lang::fmt_size(dr.free), lang::fmt_size(dr.total)), used, chips, note };
                 let sel = is_disk(&cur, &dr.root);
                 (dr.root.clone(), card, sel, !taken)
             })
             .collect();
-        let (cols, w) = widgets::columns(ui.available_width(), 280.0, 12.0, cards.len().max(1));
+        let (cols, w) = widgets::columns(ui.available_width(), sz::DISK_MIN_W, sz::S12, cards.len().max(1));
         let mut clicked: Option<String> = None;
         for chunk in cards.chunks(cols) {
             let h = chunk.iter().map(|c| widgets::disk_card_height(ui, &c.1, w)).fold(0.0, f32::max);
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing.x = sz::S12;
                 for (root, card, sel, enabled) in chunk {
                     // A click on the chosen disk keeps the folder written in the settings (slot 2: unchoose it).
-                    if widgets::disk_card(ui, &th, card, w, h, *sel, *enabled).clicked() && (slot == 2 || !*sel) {
+                    let response = widgets::disk_card(ui, &th, card, w, h, *sel, *enabled);
+                    if *sel && slot == 1 && self.reveal_destination {
+                        reveal(ui, &response);
+                    }
+                    if response.clicked() && (slot == 2 || !*sel) {
                         clicked = Some(if *sel { String::new() } else { root.clone() });
                     }
                 }
@@ -309,19 +315,22 @@ impl App {
         // A folder chosen with "Other place…" is shown as written (a network place has no card at all).
         let custom = !cur.trim().is_empty() && !cards.iter().any(|c| c.2);
         if custom {
-            widgets::card(ui, &th, 4.0, |ui| {
+            widgets::card(ui, &th, sz::S4, |ui| {
                 let sub = tr!("ui.where.custom");
                 let mut r = Row::new(cur.trim(), &sub);
                 r.lead = Lead::Icon(widgets::I_FOLDER);
                 let free = self.drive_of(&cur).map(|d| tr!("wiz.free", lang::fmt_size(d.free))).unwrap_or_default();
                 r.right = free;
-                widgets::row(ui, &th, r);
+                let response = widgets::row(ui, &th, r);
+                if slot == 1 && self.reveal_destination {
+                    reveal(ui, &response);
+                }
             });
         }
         let mut pick = false;
         let mut drop2 = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.spacing_mut().item_spacing.x = sz::S16;
             if widgets::button(ui, &th, Kind::Link, Some(widgets::I_FOLDER), &tr!("ui.where.other"), true).clicked() {
                 pick = true;
             }
@@ -365,21 +374,22 @@ impl App {
                 return;
             }
             ui.horizontal(|ui| {
-                widgets::spinner(ui, 16.0, th.acc);
+                widgets::spinner(ui, sz::S16, th.acc);
                 widgets::text(ui, &self.scan_status, font(sz::BODY), th.t2);
             });
             for _ in 0..5 {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
-                let a = ((ui.input(|i| i.time) * 2.0).sin() * 0.5 + 0.5) as f32;
-                ui.painter().rect_filled(r, egui::Rounding::same(sz::R_CARD), widgets::mix(th.card, th.cardh, a));
+                let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), sz::S52), egui::Sense::hover());
+                let a = if ui.style().animation_time == 0.0 { 0.0 } else { ((ui.input(|i| i.time) * 2.0).sin() * 0.5 + 0.5) as f32 };
+                ui.painter().rect_filled(r, egui::Rounding::same(sz::R_CARD), super::super::theme::mix(th.card, th.cardh, a));
             }
             widgets::tick(ui);
             return;
         }
         let wizard = self.wizard.is_some();
         let mut changed = false;
+        let mut rescan = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = sz::S8;
             let presets = [(0, tr!("ui.what.rec")), (1, tr!("ui.what.all")), (2, tr!("ui.what.none"))];
             for (k, label) in presets {
                 if widgets::small_button(ui, &th, Kind::Secondary, None, &label, true).clicked() {
@@ -396,8 +406,17 @@ impl App {
                 }
             }
             let txt = self.picked_text();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| widgets::text(ui, &txt, font(sz::BODY), th.t2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !wizard && self.scan_rx.is_none() {
+                    rescan = widgets::small_button(ui, &th, Kind::Link, Some(widgets::I_SYNC), &tr!("ui.rescan"), true).clicked();
+                }
+                widgets::text(ui, &txt, font(sz::BODY), th.t2);
+            });
         });
+        if rescan {
+            self.rescan();
+            return;
+        }
         let mut add: Option<(String, bool)> = None;
         for g in GROUPS.iter().chain(["system"].iter()) {
             let g = g.to_string();
@@ -422,16 +441,16 @@ impl App {
             let open = self.open.contains(&g);
             let mut toggle_open = false;
             let mut toggle_all = false;
-            widgets::card(ui, &th, 4.0, |ui| {
+            widgets::card(ui, &th, sz::S4, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
-                    ui.set_min_height(40.0);
+                    ui.set_min_height(sz::S40);
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(12.0);
+                    ui.add_space(sz::S12);
                     if widgets::checkbox(ui, &th, &tr!("ui.what.groupall"), tri, !usable.is_empty()).on_hover_text(tr!("ui.what.groupall")).clicked() {
                         toggle_all = true;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(sz::S4);
                     let title = tr!(&format!("grp.{}", g));
                     let mut right = tr!("ui.what.of", on.len(), idx.len());
                     if size > 0 {
@@ -441,6 +460,7 @@ impl App {
                     r.lead = Lead::Icon(widgets::group_icon(&g));
                     r.semi = true;
                     r.right = right;
+                    r.mono_details = true;
                     r.clickable = true;
                     r.chevron = Some(open);
                     if widgets::row(ui, &th, r).clicked() {
@@ -453,15 +473,18 @@ impl App {
                     if inside > 0 {
                         hint = format!("{} {}", hint, tr!("grp.hint.projects.inside", inside)).trim().to_string();
                     }
+                    let child_indent = sz::S12 + sz::S24 + sz::S4;
                     if !hint.is_empty() {
-                        ui.add_space(4.0);
+                        let area = ui.available_rect_before_wrap();
+                        ui.painter().hline((area.left() + child_indent + sz::S12)..=(area.right() - sz::S12), area.top(), egui::Stroke::new(sz::STROKE_HAIRLINE, th.gs));
+                        ui.add_space(sz::S4);
                         ui.horizontal(|ui| {
-                            ui.add_space(48.0);
+                            ui.add_space(child_indent + sz::S12 + sz::BTN_SM_H);
                             widgets::para(ui, &hint, th.t2);
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(sz::S4);
                     }
-                    for i in &idx {
+                    for (index, i) in idx.iter().enumerate() {
                         let row = &d.rows[*i];
                         let mut chips = vec![];
                         if row.secret {
@@ -475,11 +498,12 @@ impl App {
                         r.lead = Lead::Check((row.on && row.enabled).into());
                         r.chips = chips;
                         r.right = right;
+                        r.mono_details = true;
                         r.enabled = row.enabled;
                         r.clickable = true;
-                        r.sep = true;
+                        r.sep = index > 0 || hint.is_empty();
                         let resp = ui.horizontal(|ui| {
-                            ui.add_space(28.0);
+                            ui.add_space(child_indent);
                             widgets::row(ui, &th, r)
                         });
                         if resp.inner.clicked() {
@@ -488,9 +512,9 @@ impl App {
                         }
                     }
                     if g == "custom" {
-                        ui.add_space(6.0);
+                        ui.add_space(sz::S8);
                         ui.horizontal(|ui| {
-                            ui.add_space(40.0);
+                            ui.add_space(child_indent + sz::S12);
                             if widgets::small_button(ui, &th, Kind::Secondary, Some(widgets::I_ADD), &tr!("wiz.add"), true).clicked() {
                                 if let Some(f) = rfd::FileDialog::new().set_title(tr!("wiz.pick.folder")).pick_folder() {
                                     add = Some((f.to_string_lossy().into_owned(), false));
@@ -502,7 +526,7 @@ impl App {
                                 }
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(sz::S8);
                     }
                 }
             });
@@ -559,10 +583,10 @@ impl App {
                 (tr!("ui.sum.what"), if b > 0 { tr!("ui.picked", plural(n, "ui.pl.item"), lang::fmt_size(b)) } else { tr!("ui.picked.n", plural(n, "ui.pl.item")) }),
                 (tr!("ui.sum.when"), if sched { tr!("ui.sum.when.on", hhmm) } else { tr!("ui.sum.when.off") }),
             ];
-            widgets::glass(ui, &th, 16.0, 20.0, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
+            widgets::card(ui, &th, sz::S20, |ui| {
+                ui.spacing_mut().item_spacing.y = sz::S8;
                 widgets::text(ui, &tr!("ui.sum.t"), semi(sz::LEAD), th.t);
-                egui::Grid::new("sum").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                egui::Grid::new("sum").num_columns(2).spacing([sz::S24, sz::S8]).show(ui, |ui| {
                     for (k, v) in lines {
                         widgets::text(ui, &k, font(sz::BODY), th.t2);
                         ui.add(egui::Label::new(egui::RichText::new(v).font(font(sz::BODY)).color(th.t)).wrap());
@@ -588,5 +612,11 @@ impl App {
         if changed && !wizard {
             self.dirty = true;
         }
+    }
+}
+
+fn reveal(ui: &egui::Ui, response: &egui::Response) {
+    if !ui.clip_rect().contains_rect(response.rect) {
+        response.scroll_to_me(Some(egui::Align::Center));
     }
 }

@@ -224,10 +224,6 @@ fn programs_report(export: &str, registry: &[Program], store: Option<&[Program]>
     report
 }
 
-fn safe_name(s: &str) -> String {
-    s.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect()
-}
-
 fn utf16_bytes(s: &str) -> Vec<u8> {
     let mut v = vec![0xff, 0xfe];
     for u in s.encode_utf16() {
@@ -319,7 +315,10 @@ fn collect_inventory(s: &Settings, items: &[&Item], dir: &Path) -> Vec<String> {
                 let td = dir.join("tasks");
                 let _ = fs::create_dir_all(&td);
                 for (name, xml) in sys::user_tasks() {
-                    let _ = fs::write(td.join(format!("{}.xml", safe_name(&name))), utf16_bytes(&xml));
+                    if let Some(file) = sys::task_file(&name) {
+                        let path = td.join(file);
+                        let _ = fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(path, utf16_bytes(&xml)));
+                    }
                 }
             })
         });
@@ -466,6 +465,24 @@ fn save_inventory(wifi: &mut WifiExport, s: &Settings, kit: &Path, enc: bool, ma
     }
     copy_tree(collected, &dir);
     let inv = &s.inventory;
+    let allowed = !s.secrets_only_encrypted || enc;
+    if !allowed && may_purge {
+        if let Err(e) = fs::remove_file(dir.join("user-env.json")) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                out.line(tr!("env.fail"));
+            }
+        }
+    }
+    if inv.env {
+        if !allowed {
+            out.line(tr!("upd.env.enc"));
+        }
+        if crate::environment::backup(&dir, allowed) {
+            done.push(tr!("inv.env"));
+        } else {
+            out.line(tr!("env.fail"));
+        }
+    }
     if inv.wsl {
         // Home folders of each Linux distribution, once a week.
         for distro in sys::wsl_distros() {
@@ -1031,8 +1048,6 @@ mod tests {
         assert_eq!(pad("", 2), "  ");
         assert_eq!(csv("a\"b"), "\"a\"\"b\"");
         assert_eq!(csv(""), "\"\"");
-        assert_eq!(safe_name(r#"a\b/c:d*e?f"g<h>i|j"#), "a_b_c_d_e_f_g_h_i_j");
-        assert_eq!(safe_name("Норм имя"), "Норм имя");
         let u = utf16_bytes("aб");
         assert_eq!(u, vec![0xff, 0xfe, b'a', 0, 0x31, 0x04]);
     }
@@ -1105,7 +1120,7 @@ mod tests {
         crate::testkit::put(&kit.join("inventory/tasks/old-task.xml"), "old");
         crate::testkit::put(&kit.join("inventory/other.txt"), "kept");
         let mut s = Settings::default();
-        s.inventory = crate::settings::Inventory { programs: false, extensions: false, packages: false, tasks: false, startup: false, wsl: false, wifi: true, drivers: false };
+        s.inventory = crate::settings::Inventory { programs: false, extensions: false, packages: false, tasks: false, startup: false, env: false, wsl: false, wifi: true, drivers: false };
         s.secrets_only_encrypted = true;
         let r = crate::testkit::run_job(
             |o| {
@@ -1130,7 +1145,7 @@ mod tests {
     fn collecting_nothing_runs_nothing() {
         let sb = crate::testkit::Sandbox::new("collect");
         let mut s = Settings::default();
-        s.inventory = crate::settings::Inventory { programs: false, extensions: false, packages: false, tasks: false, startup: false, wsl: false, wifi: false, drivers: false };
+        s.inventory = crate::settings::Inventory { programs: false, extensions: false, packages: false, tasks: false, startup: false, env: false, wsl: false, wifi: false, drivers: false };
         let dir = sb.tmp.join("lists");
         let done = collect_inventory(&s, &[], &dir);
         assert!(done.is_empty());

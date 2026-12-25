@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const KIT_FOLDER: &str = "ReinstallKit";
 pub const GROUPS: [&str; 12] = ["personal", "projects", "custom", "editors", "ai", "make", "dev", "gaming", "other", "discovered", "browsers", "secrets"];
-pub const INV_IDS: [&str; 8] = ["programs", "extensions", "packages", "tasks", "startup", "wsl", "wifi", "drivers"];
+pub const INV_IDS: [&str; 9] = ["programs", "extensions", "packages", "tasks", "startup", "env", "wsl", "wifi", "drivers"];
 pub const JUNK: [&str; 9] = ["node_modules/**", ".venv/**", "venv/**", "__pycache__/**", ".pytest_cache/**", ".mypy_cache/**", "*.pyc", "Thumbs.db", "desktop.ini"];
 
 fn yes() -> bool {
@@ -39,6 +39,8 @@ pub struct Inventory {
     pub packages: bool,
     pub tasks: bool,
     pub startup: bool,
+    #[serde(default = "yes")]
+    pub env: bool,
     pub wsl: bool,
     pub wifi: bool,
     pub drivers: bool,
@@ -51,6 +53,7 @@ impl Inventory {
             "packages" => self.packages,
             "tasks" => self.tasks,
             "startup" => self.startup,
+            "env" => self.env,
             "wsl" => self.wsl,
             "wifi" => self.wifi,
             "drivers" => self.drivers,
@@ -64,6 +67,7 @@ impl Inventory {
             "packages" => self.packages = v,
             "tasks" => self.tasks = v,
             "startup" => self.startup = v,
+            "env" => self.env = v,
             "wsl" => self.wsl = v,
             "wifi" => self.wifi = v,
             "drivers" => self.drivers = v,
@@ -528,7 +532,7 @@ mod tests {
             assert_eq!(s.keep_days(), want);
         }
         let mut inv = Inventory::default();
-        for id in ["programs", "extensions", "packages", "tasks", "startup", "wsl", "wifi", "drivers"] {
+        for id in ["programs", "extensions", "packages", "tasks", "startup", "env", "wsl", "wifi", "drivers"] {
             inv.set(id, false);
             assert!(!inv.get(id), "{}", id);
             inv.set(id, true);

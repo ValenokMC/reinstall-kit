@@ -57,6 +57,29 @@ fn free_letter() -> char {
 
 // ---- The whole way: dry run, update, again, check, restore ----
 #[test]
+fn environment_inventory_obeys_encryption_even_after_opt_out() {
+    let sb = Sandbox::new("env-policy");
+    fill(&sb);
+    let place = sb.marked_place("env");
+    let file = Sandbox::kit(&place).join("inventory/user-env.json");
+    sb.settings(&[&place], json!({"inventory":{"env":true}}));
+    assert!(sb.update(false, false).text().contains("upd.env.enc"));
+    assert!(!file.exists());
+    crate::sys::set_encrypted_for_tests(Some(true));
+    sb.update(false, false);
+    assert_eq!(fs::read(&file).unwrap(), b"[]");
+    sb.settings(&[&place], json!({"inventory":{"env":false}}));
+    crate::sys::set_encrypted_for_tests(Some(false));
+    assert!(sb.check().text().contains("chk.enc.leak"));
+    sb.update(true, false);
+    sb.update(false, true);
+    assert!(file.exists());
+    sb.update(false, false);
+    assert!(!file.exists());
+    assert!(!sb.check().text().contains("chk.enc.leak"));
+}
+
+#[test]
 fn update_check_restore_round_trip() {
     let sb = Sandbox::new("round");
     fill(&sb);

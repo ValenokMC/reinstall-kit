@@ -234,7 +234,7 @@ pub struct App {
     save_rx: Option<Receiver<Vec<(String, Place)>>>,
     saving: Option<Saving>,
     rst_kit: Option<String>,
-    rst_on: [bool; 10],
+    rst_on: [bool; restore::STEPS.len()],
     about_open: bool,
     release: releases::Release,
     modal: Option<Modal>,
@@ -506,9 +506,9 @@ impl App {
         let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
         let theme_pref = settings.as_ref().map(|s| s.theme.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "auto".into());
         let lang_pref = settings.as_ref().map(|s| s.language.clone()).unwrap_or_else(|| "auto".into());
-        let mut rst_on = [true; 10];
-        rst_on[8] = false; // Wi-Fi and drivers are optional: off unless asked for
-        rst_on[9] = false;
+        let mut rst_on = [true; restore::STEPS.len()];
+        rst_on[9] = false; // Wi-Fi and drivers are optional: off unless asked for
+        rst_on[10] = false;
         let mut app = App {
             ctx,
             env,
@@ -1242,7 +1242,10 @@ impl App {
                     if on[6] || on[7] {
                         lines.push(tr!("ui.rst.c.tasks"));
                     }
-                    if on[8] || on[9] {
+                    if on[8] {
+                        lines.push(tr!("ui.rst.c.env"));
+                    }
+                    if on[9] || on[10] {
                         lines.push(tr!("ui.rst.c.optional"));
                     }
                     for l in lines {

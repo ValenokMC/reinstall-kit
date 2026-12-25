@@ -14,6 +14,7 @@ mod scan;
 mod settings;
 mod sync;
 mod sys;
+mod environment;
 #[cfg(test)]
 mod testkit;
 mod ui;
@@ -150,7 +151,7 @@ fn main() {
             code
         }
         "--restore-dry" => {
-            let steps = restore::STEPS.iter().take(8).map(|s| s.to_string()).collect();
+            let steps = restore::STEPS.iter().take(9).map(|s| s.to_string()).collect();
             let (code, _) = headless(|o| restore::run(arg(1), true, steps, o));
             code
         }

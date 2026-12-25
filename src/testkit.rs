@@ -184,7 +184,7 @@ impl Sandbox {
         let mut v = serde_json::json!({
             "version": 1, "language": "en", "secretsOnlyEncrypted": true, "keepVersionsDays": 30, "copyThreads": 2, "notify": false, "schedule": {"enabled": false, "time": "03:00"},
             "destinations": places.iter().map(|p| serde_json::json!({"path": p.to_string_lossy()})).collect::<Vec<_>>(),
-            "inventory": {"programs": false, "extensions": false, "packages": false, "tasks": false, "startup": false, "wsl": false, "wifi": false, "drivers": false},
+            "inventory": {"programs": false, "extensions": false, "packages": false, "tasks": false, "startup": false, "env": false, "wsl": false, "wifi": false, "drivers": false},
             "items": [ self.item("data", r"files\data", &self.src, false) ],
         });
         if let (Some(a), Some(b)) = (v.as_object_mut(), extra.as_object()) {

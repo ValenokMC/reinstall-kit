@@ -319,6 +319,7 @@ pub fn scan(settings: Option<&Settings>, out: &Out) -> ScanResult {
     let startup = sys::known_folder("Startup").unwrap_or_default();
     let sc = std::fs::read_dir(&startup).map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase() != "desktop.ini").count()).unwrap_or(0);
     res.inventory.push(inv("startup", true, true, tr!("scan.count", sc)));
+    res.inventory.push(inv("env", true, true, String::new()));
     let wsl = sys::wsl_distros();
     res.inventory.push(inv("wsl", !wsl.is_empty(), !wsl.is_empty(), wsl.join(", ")));
     res.inventory.push(inv("wifi", wifi, false, tr!("scan.wifi.note")));

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-pub const STEPS: [&str; 10] = ["folders", "apps", "secrets", "programs", "extensions", "packages", "tasks", "startup", "wifi", "drivers"];
+pub const STEPS: [&str; 11] = ["folders", "apps", "secrets", "programs", "extensions", "packages", "tasks", "startup", "env", "wifi", "drivers"];
 
 fn step_of(m: &Item) -> &'static str {
     match m.group.as_str() {
@@ -44,6 +44,75 @@ fn strip_user_id(xml: &str) -> String {
     s
 }
 
+fn import_ok(result: Option<(i32, String)>) -> bool {
+    let Some((0, text)) = result else { return false };
+    let text = text.to_lowercase();
+    ![
+        "failed",
+        "not installed",
+        "not found",
+        "no package found",
+        "unavailable",
+        "not available",
+        "unable to install",
+        "no applicable installer",
+        "couldn’t install",
+        "couldn't install",
+        "could not",
+        "не удалось",
+        "не установлен",
+        "не найден",
+        "недоступ",
+        "пропущен",
+        "ошибка",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+}
+
+fn install_extensions(ext: &[String], mut run: impl FnMut(&[&str]) -> bool) -> usize {
+    let mut failed = 0;
+    for batch in ext.chunks(12) {
+        let mut args: Vec<_> = batch.iter().flat_map(|x| ["--install-extension", x.as_str()]).collect();
+        args.push("--force");
+        if !run(&args) {
+            failed += batch
+                .iter()
+                .filter(|x| !run(&["--install-extension", x.as_str(), "--force"]))
+                .count();
+        }
+    }
+    failed
+}
+
+#[test]
+fn winget_status() {
+    assert!(import_ok(Some((0, "Successfully installed".into()))));
+    assert!(!import_ok(None));
+    for (code, text) in [
+        (1, ""),
+        (0, "Failed to install"),
+        (0, "Package not installed"),
+        (0, "Пакет недоступен"),
+    ] {
+        assert!(!import_ok(Some((code, text.into()))));
+    }
+}
+
+#[test]
+fn extension_batch_retries_only_failed_group() {
+    let ids: Vec<_> = (0..14).map(|i| format!("test.ext{i}")).collect();
+    let mut calls = vec![];
+    let bad = install_extensions(&ids, |args| {
+        calls.push(args.to_vec().join(" "));
+        !args.contains(&"test.ext13")
+    });
+    assert_eq!(bad, 1);
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].matches("--install-extension").count(), 12);
+    assert_eq!(calls[1], "--install-extension test.ext12 --install-extension test.ext13 --force");
+}
+
 pub fn run(kit: String, dry: bool, steps: Vec<String>, out: Out) -> i32 {
     let code = run_inner(&kit, dry, &steps, &out);
     out.send(Msg::Done(code));
@@ -64,7 +133,7 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
     // An item whose folder name inside the kit is unusable (empty, outside the kit...) is not restored.
     let bad = s.validate();
     let items: Vec<&Item> = s.items.iter().enumerate().filter(|(i, m)| m.enabled && !bad.iter().any(|(b, _)| b == i)).map(|(_, m)| m).collect();
-    let total = items.len() + 7;
+    let total = items.len() + 8;
     let mut step = 0;
     let head = |t: String| {
         out.line("");
@@ -186,8 +255,13 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
             out.line(format!("    {}", ids.join(", ")));
         } else {
             say(tr!("rst.programs.start", ids.len()));
-            sys::run("winget", &["import", "-i", &wg.to_string_lossy(), "--accept-package-agreements", "--accept-source-agreements", "--ignore-unavailable", "--disable-interactivity"]);
-            say(tr!("rst.programs.done"));
+            let result = sys::run("winget", &["import", "-i", &wg.to_string_lossy(), "--accept-package-agreements", "--accept-source-agreements", "--ignore-unavailable", "--disable-interactivity"]);
+            if import_ok(result) {
+                say(tr!("rst.programs.done"));
+            } else {
+                errors += 1;
+                say(tr!("rst.programs.partial", inv.join("programs-report.md").display()));
+            }
         }
         let csv = inv.join("installed-programs.csv");
         if csv.exists() {
@@ -206,6 +280,7 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
         for e in fs::read_dir(&inv).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(cli) = name.strip_prefix("extensions-").and_then(|n| n.strip_suffix(".txt")) else { continue };
+            if !crate::scan::EDITOR_CLIS.contains(&cli) { continue; }
             any = true;
             let ext: Vec<String> = fs::read_to_string(e.path()).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
             if !sys::has_tool(cli) {
@@ -213,7 +288,10 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
             } else if dry {
                 say(tr!("rst.ext.would", cli, ext.len()));
             } else {
-                let bad = ext.iter().filter(|x| !sys::run_ok(cli, &["--install-extension", x.as_str(), "--force"])).count();
+                let (valid, invalid): (Vec<_>, Vec<_>) = ext.iter().cloned().partition(|id|
+                    id.contains('.') && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
+                let bad = invalid.len() + install_extensions(&valid, |args| sys::run_ok(cli, args));
+                errors += bad as u64;
                 say(tr!("rst.ext.done", cli, ext.len() - bad, bad));
             }
         }
@@ -274,16 +352,15 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
         skip(tr!("rst.notselected"));
     } else {
         let mut any = false;
-        for e in fs::read_dir(inv.join("tasks")).into_iter().flatten().flatten() {
-            let file = e.file_name().to_string_lossy().into_owned();
-            let Some(name) = file.strip_suffix(".xml") else { continue };
+        for (name, file) in sys::task_files(&inv.join("tasks")) {
+            let name = name.as_str();
             any = true;
             if sys::task_state(name).is_some() {
                 say(tr!("rst.task.exists", name));
             } else if dry {
                 say(tr!("rst.task.would", name));
             } else {
-                match sys::task_register(name, &strip_user_id(&read_utf16_or_utf8(&e.path()))) {
+                match sys::restore_task(name, &strip_user_id(&read_utf16_or_utf8(&file))) {
                     Ok(()) => say(tr!("rst.task.done", name)),
                     Err(err) => {
                         errors += 1;
@@ -327,6 +404,15 @@ fn run_inner(kit_s: &str, dry: bool, steps: &[String], out: &Out) -> i32 {
         if reg.exists() {
             say(tr!("rst.startup.reg", reg.display()));
         }
+    }
+
+    head(tr!("rst.h.env"));
+    step += 1;
+    out.progress(step, total, &tr!("rst.h.env"));
+    if on("env") {
+        errors += crate::environment::restore(&inv, dry, &say);
+    } else {
+        skip(tr!("rst.notselected"));
     }
 
     // ---- Optional: Wi-Fi networks and drivers ----

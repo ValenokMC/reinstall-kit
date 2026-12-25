@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Layout};
 use std::path::Path;
 
 /// The four groups of steps (indexes into `restore::STEPS`).
-const GROUPS: [(&str, &[usize]); 4] = [("ui.rst.g.mine", &[0, 1, 2]), ("ui.rst.g.programs", &[3, 4, 5]), ("ui.rst.g.system", &[6, 7]), ("ui.rst.g.extra", &[8, 9])];
+const GROUPS: [(&str, &[usize]); 4] = [("ui.rst.g.mine", &[0, 1, 2]), ("ui.rst.g.programs", &[3, 4, 5]), ("ui.rst.g.system", &[6, 7, 8]), ("ui.rst.g.extra", &[9, 10])];
 
 impl App {
     pub(in super::super) fn restore_page(&mut self, ui: &mut egui::Ui) {

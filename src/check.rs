@@ -116,14 +116,18 @@ fn run_inner(out: &Out) -> i32 {
         if !kit.join("_kit").join("ReinstallKit.exe").exists() {
             bad!(tr!("chk.dest.noapp", d));
         }
-        if !secrets.is_empty() {
+        let env_leak = only_enc && !enc && kit.join("inventory/user-env.json").exists();
+        if !secrets.is_empty() || env_leak {
             if enc {
                 good(tr!("chk.enc.yes", d));
                 secrets_saved = true;
             } else if only_enc {
                 // also in the old versions: they stay on this disk for weeks
                 let days: Vec<std::path::PathBuf> = std::fs::read_dir(kit.join("_versions")).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-                let leak: Vec<String> = secrets.iter().filter(|m| kit.join(&m.dest).exists() || days.iter().any(|day| day.join(&m.dest).exists())).map(|m| item_title(m)).collect();
+                let mut leak: Vec<String> = secrets.iter().filter(|m| kit.join(&m.dest).exists() || days.iter().any(|day| day.join(&m.dest).exists())).map(|m| item_title(m)).collect();
+                if env_leak {
+                    leak.push("inventory/user-env.json".into());
+                }
                 if leak.is_empty() {
                     good(tr!("chk.enc.clean", d));
                 } else {

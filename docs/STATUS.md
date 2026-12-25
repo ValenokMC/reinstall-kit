@@ -2,6 +2,15 @@
 
 Last updated: 2026-12-25. Also see [`README.md`](../README.md) and [`README.ru.md`](../README.ru.md).
 
+## Release v1.5.0 (2026-12-25)
+
+- Windows environment inventory and restore cover user PATH, other HKCU string variables, user fonts and custom hosts entries. The existing encrypted-only policy applies to user-env.json because variable values may contain secrets. PATH merges without duplicate entries, existing variables and font files are preserved, and elevated hosts updates save hosts.rk-bak before appending missing lines.
+- Scheduler inventory walks user folders to depth 16 with a visited set, excluding Microsoft and the existing updater filters. Restore reads both legacy flat XML and prefixed nested paths, strips UserId and creates missing tasks without replacing existing ones.
+- Winget import checks the exit status and English/Russian output for incomplete installations and points to programs-report.md. Editor extensions install in batches of 12 with individual retries on batch failure.
+- Restore has 11 choices, with Windows environment third under System. Wi-Fi and drivers remain optional. Both catalogs have 539 matching keys.
+- Review fixes: hosts elevation is checked only for missing entries, and permission warnings no longer suppress earlier errors. Font registration checks existing paths regardless of case, distinguishes collections from single fonts and prunes obsolete backup fonts after successful copying. Check flags exposed user-env.json even without other secret items. Manual cleanup on confirmed unencrypted destinations also covers disabled environment inventory. Both plan headings use uppercase.
+- Verification: 151 release tests passed; zero raw UI literal matches outside `theme.rs`; `build.ps1 -Installer` built `ReinstallKit.exe` and `ReinstallKit-setup.exe`. Live Windows restore and registry writes were not exercised.
+
 ## Release v1.4.0 (2026-12-25)
 
 - Scanning uses up to four concurrent workers, avoids a duplicate profile walk, and measures filtered content. Glob matching no longer builds character vectors per path.
@@ -25,7 +34,8 @@ Last updated: 2026-12-25. Also see [`README.md`](../README.md) and [`README.ru.m
 
 ## Current state
 
-- **Latest release:** **v1.4.0** (2026-12-25) — faster parallel scanning & filtering, 4-source `programs-report.md`, and opt-in AppData auto-discovery, published to GitHub Releases (`ReinstallKit.exe` + `ReinstallKit-setup.exe`).
+- **Latest release:** **v1.5.0** (2026-12-25) — Windows environment migration (PATH/env, user fonts, hosts), Task Scheduler subfolders, winget error reporting, and batched editor extension installs, published to GitHub Releases (`ReinstallKit.exe` + `ReinstallKit-setup.exe`).
+- **Previous release (v1.4.0, 2026-12-25):** faster parallel scanning & filtering, 4-source `programs-report.md`, and opt-in AppData auto-discovery.
 - **Previous release (v1.3.1, 2026-12-25):** on-demand GitHub Releases update check in Settings → About.
 - **Previous release (v1.3.0, 2026-12-25):** full UI Canon redesign (Variant A).
 - **Previous release (v1.2.0, 2026-12-09):** Core copy engine rewrite, dark/light/Windows themes, safe graphics mode, open browser file handling, screen reader support.

@@ -506,6 +506,7 @@ impl Drop for Slot {
 
 /// Runs a program with no visible window; returns its exit code and what it printed.
 pub fn run(prog: &str, args: &[&str]) -> Option<(i32, String)> {
+    let import = prog == "winget" && args.first() == Some(&"import");
     let path = find_in_path(prog)?;
     let _slot = Slot::take();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -516,9 +517,14 @@ pub fn run(prog: &str, args: &[&str]) -> Option<(i32, String)> {
     } else {
         Command::new(&path)
     };
-    cmd.args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stderr(if import { Stdio::piped() } else { Stdio::null() });
     let out = cmd.output().ok()?;
-    Some((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned()))
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if import {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    Some((out.status.code().unwrap_or(-1), text))
 }
 pub fn run_ok(prog: &str, args: &[&str]) -> bool {
     matches!(run(prog, args), Some((0, _)))
@@ -563,31 +569,156 @@ fn my_sid() -> String {
         .unwrap_or_default()
 }
 
-/// Tasks in the root folder that the user made (run as this user), without well-known updaters. Returns (name, xml).
+const MAX_TASK_DEPTH: usize = 16;
+
+fn valid_task(name: &str) -> bool {
+    let mut parts = name.split('\\');
+    if parts.clone().count() > MAX_TASK_DEPTH + 1
+        || (name.contains('\\') && parts.clone().next().unwrap().eq_ignore_ascii_case("Microsoft"))
+    {
+        return false;
+    }
+    parts.all(|s| !s.is_empty() && !s.ends_with(['.', ' ']) && !s.chars().any(|c| c.is_control() || "/:*?\"<>|".contains(c)))
+}
+
+// Prefix components to avoid device names (CON etc.) and file/folder collisions.
+// Old root-level XML files have no prefix and are read literally.
+pub fn task_file(name: &str) -> Option<std::path::PathBuf> {
+    if !valid_task(name) {
+        return None;
+    }
+    let mut path = std::path::PathBuf::from("paths");
+    let mut parts = name.rsplitn(2, '\\');
+    let leaf = parts.next()?;
+    if let Some(parent) = parts.next() {
+        for part in parent.split('\\') {
+            path.push(format!("d-{part}"));
+        }
+    }
+    path.push(format!("t-{leaf}.xml"));
+    Some(path)
+}
+
+fn task_from_file(file: &str) -> Option<String> {
+    let bare = file.strip_suffix(".xml")?;
+    if !bare.contains('\\') {
+        return valid_task(bare).then(|| bare.to_owned());
+    }
+    let mut parts = bare.strip_prefix("paths\\")?.split('\\');
+    let leaf = parts.next_back()?.strip_prefix("t-")?;
+    let mut decoded = parts.map(|s| s.strip_prefix("d-")).collect::<Option<Vec<_>>>()?;
+    decoded.push(leaf);
+    let name = decoded.join("\\");
+    valid_task(&name).then_some(name)
+}
+
+pub fn task_files(root: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    use std::os::windows::fs::MetadataExt;
+    let mut result = vec![];
+    let mut stack = vec![(root.to_owned(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(meta) = dir.symlink_metadata() else { continue };
+        if meta.file_attributes() & 0x400 != 0 {
+            continue;
+        }
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            let path = e.path();
+            if kind.is_dir() && depth <= MAX_TASK_DEPTH && (depth > 0 || e.file_name() == "paths") {
+                stack.push((path, depth + 1));
+            } else if kind.is_file() {
+                if let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.to_str()).and_then(task_from_file) {
+                    result.push((name, path));
+                }
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn scheduler_paths_round_trip() {
+    for name in [r"Tools\Ещё\Task", "CON", r"Backup\Daily"] {
+        assert_eq!(task_from_file(task_file(name).unwrap().to_str().unwrap()).as_deref(), Some(name));
+    }
+    assert_eq!(task_from_file("daily.xml").as_deref(), Some("daily"));
+    for bad in [r"..\escape", r"a\..\b", r"\root", r"Microsoft\Windows\Task", "a:b", "a/b", "a*"] {
+        assert!(task_file(bad).is_none());
+    }
+    assert!(task_from_file(r"paths\d-..\t-escape.xml").is_none());
+}
+
+#[test]
+fn mixed_task_inventory() {
+    let tmp = crate::testkit::Tmp::new("mixed-tasks");
+    let root = tmp.join("tasks");
+    crate::testkit::put(&root.join("daily.xml"), "legacy");
+    crate::testkit::put(&root.join(task_file(r"Tools\daily").unwrap()), "nested");
+    crate::testkit::put(&root.join("paths/d-Microsoft/t-invalid.xml"), "invalid");
+    let mut names: Vec<_> = task_files(&root).into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    assert_eq!(names, [r"Tools\daily", "daily"]);
+}
+
+/// Tasks in user folders that the user made (run as this user), without well-known updaters. Returns (name, xml).
 pub fn user_tasks() -> Vec<(String, String)> {
     let user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
     let sid = my_sid().to_lowercase();
-    let skip = ["onedrive", "microsoftedgeupdate", "googleupdate", "googleupdater", "user_feed_synchronization", "opera ", "brave", "adobe",
-                "dropbox", "zoom", "ccleaner", "npcap", "createexplorershellunelevatedtask", "optimize start menu"];
+    let skip = [
+        "onedrive",
+        "microsoftedgeupdate",
+        "googleupdate",
+        "googleupdater",
+        "user_feed_synchronization",
+        "opera ",
+        "brave",
+        "adobe",
+        "dropbox",
+        "zoom",
+        "ccleaner",
+        "npcap",
+        "createexplorershellunelevatedtask",
+        "optimize start menu",
+    ];
     let mut v = vec![];
     unsafe {
         let Ok(folder) = task_root() else { return v };
-        let Ok(tasks) = folder.GetTasks(0) else { return v };
-        let n = tasks.Count().unwrap_or(0);
-        for i in 1..=n {
-            let Ok(t) = tasks.get_Item(&VARIANT::from(i)) else { continue };
-            let name = t.Name().map(|b| b.to_string()).unwrap_or_default();
-            let lname = name.to_lowercase();
-            if name.is_empty() || lname.starts_with("reinstall kit") || skip.iter().any(|s| lname.starts_with(s)) {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![(folder, 0)];
+        while let Some((folder, depth)) = pending.pop() {
+            let Ok(path) = folder.Path() else { continue };
+            let path = path.to_string().to_lowercase();
+            if path == r"\microsoft" || path.starts_with(r"\microsoft\") || !seen.insert(path) {
                 continue;
             }
-            let xml = t.Xml().map(|b| b.to_string()).unwrap_or_default();
-            let uid = tag(&xml, "UserId").to_lowercase();
-            let author = tag(&xml, "Author").to_lowercase();
-            let mine = !uid.is_empty() && (uid == sid || uid == user || uid.ends_with(&format!("\\{}", user)));
-            let by_me = author.is_empty() || author == user || author.ends_with(&format!("\\{}", user));
-            if mine && by_me {
-                v.push((name, xml));
+            if depth < MAX_TASK_DEPTH {
+                if let Ok(children) = folder.GetFolders(0) {
+                    for i in 1..=children.Count().unwrap_or(0) {
+                        if let Ok(child) = children.get_Item(&VARIANT::from(i)) {
+                            pending.push((child, depth + 1));
+                        }
+                    }
+                }
+            }
+            let Ok(tasks) = folder.GetTasks(0) else { continue };
+            let n = tasks.Count().unwrap_or(0);
+            for i in 1..=n {
+                let Ok(t) = tasks.get_Item(&VARIANT::from(i)) else { continue };
+                let name = t.Name().map(|b| b.to_string()).unwrap_or_default();
+                let lname = name.to_lowercase();
+                if name.is_empty() || lname.starts_with("reinstall kit") || skip.iter().any(|s| lname.starts_with(s)) {
+                    continue;
+                }
+                let xml = t.Xml().map(|b| b.to_string()).unwrap_or_default();
+                let uid = tag(&xml, "UserId").to_lowercase();
+                let author = tag(&xml, "Author").to_lowercase();
+                let mine = !uid.is_empty() && (uid == sid || uid == user || uid.ends_with(&format!("\\{}", user)));
+                let by_me = author.is_empty() || author == user || author.ends_with(&format!("\\{}", user));
+                if mine && by_me {
+                    if let Ok(full) = t.Path() {
+                        v.push((full.to_string().trim_start_matches('\\').to_owned(), xml));
+                    }
+                }
             }
         }
     }
@@ -605,15 +736,43 @@ pub fn task_state(name: &str) -> Option<bool> {
 
 /// Creates or replaces a task for the current user from its XML definition.
 pub fn task_register(name: &str, xml: &str) -> Result<(), String> {
+    register_task(name, xml, TASK_CREATE_OR_UPDATE.0)
+}
+
+pub fn restore_task(name: &str, xml: &str) -> Result<(), String> {
+    register_task(name, xml, TASK_CREATE.0)
+}
+
+fn register_task(name: &str, xml: &str, flags: i32) -> Result<(), String> {
     unsafe {
-        let folder = task_root().map_err(|e| e.message().to_string())?;
+        let mut folder = task_root().map_err(|e| e.message().to_string())?;
         let e = VARIANT::default();
+        let mut parts = name.rsplitn(2, '\\');
+        let name = parts.next().unwrap();
+        if let Some(parent) = parts.next() {
+            for component in parent.split('\\') {
+                let child = BSTR::from(component);
+                folder = folder
+                    .GetFolder(&child)
+                    .or_else(|_| folder.CreateFolder(&child, &e))
+                    .map_err(|e| e.message().to_string())?;
+            }
+        }
         folder
-            .RegisterTask(&BSTR::from(name), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &e, &e, TASK_LOGON_INTERACTIVE_TOKEN, &e)
+            .RegisterTask(
+                &BSTR::from(name),
+                &BSTR::from(xml),
+                flags,
+                &e,
+                &e,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &e,
+            )
             .map(|_| ())
             .map_err(|e| e.message().to_string())
     }
 }
+
 fn task_delete_raw(name: &str) {
     unsafe {
         if let Ok(folder) = task_root() {

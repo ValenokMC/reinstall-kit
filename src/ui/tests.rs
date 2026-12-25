@@ -1002,6 +1002,7 @@ fn restore_grid_and_contents_toolbar_fit_both_window_sizes() {
     let _l = crate::lang::test_lock();
     for lang in LANGS {
         crate::lang::init(lang);
+        assert!(pages::is_heading(&tr!("rst.h.env")));
         for size in &SIZES[..2] {
             let ctx = new_ctx();
             let mut a = restore(&ctx);
@@ -1030,44 +1031,43 @@ fn restore_grid_and_contents_toolbar_fit_both_window_sizes() {
 fn restore_tab_reveals_focused_steps() {
     let _l = crate::lang::test_lock();
     crate::lang::init("ru");
-    let ctx = new_ctx();
-    ctx.enable_accesskit();
-    let size = SIZES[0];
-    let mut a = restore(&ctx);
-    settle(&ctx, &mut a, size);
-    let mut startup = false;
-    for i in 0..16 {
-        frame(&ctx, &mut a, size, key(Key::Tab));
-        for _ in 0..30 {
-            frame(&ctx, &mut a, size, vec![]);
-        }
-        let out = frame(&ctx, &mut a, size, vec![]);
-        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
-        let node = &tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap().1;
-        let name = node.name().unwrap_or_default();
-        if i == 2 {
-            assert_eq!(name, tr!("ui.nav.settings"));
-        }
-        if i == 3 {
-            assert_eq!(name, tr!("ui.rst.other"));
-        }
-        for step in ["startup", "drivers"] {
-            let title = tr!(&format!("ui.rst.step.{step}"));
-            if name.starts_with(&title) {
-                visible(&out, size, &title, "Tab focus");
-                let clip = texts(&out).into_iter().find(|t| t.text == title).unwrap().clip;
-                let focused = ctx.memory(|m| m.focused()).unwrap();
-                let rect = ctx.read_response(focused).unwrap().rect;
-                assert!(clip.contains_rect(rect), "{title}: {rect:?} outside {clip:?}");
-                if step == "drivers" {
-                    assert!(startup);
-                    return;
+    for &size in &SIZES[..2] {
+        let ctx = new_ctx();
+        ctx.enable_accesskit();
+        let mut a = restore(&ctx);
+        assert_eq!(crate::restore::STEPS.len(), 11);
+        assert!(a.rst_on[..9].iter().all(|x| *x) && !a.rst_on[9] && !a.rst_on[10]);
+        settle(&ctx, &mut a, size);
+        let mut reached = vec![];
+        for i in 0..16 {
+            frame(&ctx, &mut a, size, key(Key::Tab));
+            for _ in 0..30 {
+                frame(&ctx, &mut a, size, vec![]);
+            }
+            let out = frame(&ctx, &mut a, size, vec![]);
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            let node = &tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap().1;
+            let name = node.name().unwrap_or_default();
+            if i == 2 {
+                assert_eq!(name, tr!("ui.nav.settings"));
+            }
+            if i == 3 {
+                assert_eq!(name, tr!("ui.rst.other"));
+            }
+            for step in crate::restore::STEPS {
+                let title = tr!(&format!("ui.rst.step.{step}"));
+                if name.starts_with(&title) {
+                    visible(&out, size, &title, "Tab focus");
+                    let clip = texts(&out).into_iter().find(|t| t.text == title).unwrap().clip;
+                    let focused = ctx.memory(|m| m.focused()).unwrap();
+                    let rect = ctx.read_response(focused).unwrap().rect;
+                    assert!(clip.contains_rect(rect), "{title}: {rect:?} outside {clip:?}");
+                    reached.push(step);
                 }
-                startup = true;
             }
         }
+        assert_eq!(reached, crate::restore::STEPS);
     }
-    panic!("Tab did not reach Drivers");
 }
 
 #[test]

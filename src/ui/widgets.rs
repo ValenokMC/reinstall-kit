@@ -179,6 +179,11 @@ pub fn small_button(ui: &mut Ui, th: &Theme, kind: Kind, icon: Option<char>, lab
     button_h(ui, th, kind, icon, label, enabled, sz::BTN_SM_H)
 }
 pub fn button_h(ui: &mut Ui, th: &Theme, kind: Kind, icon: Option<char>, label: &str, enabled: bool, h: f32) -> Response {
+    button_sized(ui, th, kind, icon, label, enabled, h, label)
+}
+
+/// Reserve space for the longer caption when a button changes state.
+pub fn button_sized(ui: &mut Ui, th: &Theme, kind: Kind, icon: Option<char>, label: &str, enabled: bool, h: f32, reserve: &str) -> Response {
     let fade = if enabled && ui.is_enabled() { 1.0 } else { 0.42 };
     let fg = match kind {
         Kind::Primary => th.onacc,
@@ -198,7 +203,8 @@ pub fn button_h(ui: &mut Ui, th: &Theme, kind: Kind, icon: Option<char>, label: 
         sz::S16
     };
     let iw = ig.as_ref().map(|g| g.size().x + sz::S8).unwrap_or(0.0);
-    let size = vec2(pad * 2.0 + iw + g.size().x, h);
+    let width = if reserve == label { g.size().x } else { g.size().x.max(galley(ui, reserve, semi(sz::BODY), fg).size().x) };
+    let size = vec2(pad * 2.0 + iw + width, h);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let typ = if kind == Kind::Link { WidgetType::Link } else { WidgetType::Button };
     resp.widget_info(|| WidgetInfo::labeled(typ, enabled, label));
@@ -220,7 +226,7 @@ pub fn button_h(ui: &mut Ui, th: &Theme, kind: Kind, icon: Option<char>, label: 
             }
             Kind::Link => {}
         }
-        let mut x = rect.left() + pad;
+        let mut x = rect.left() + pad + (width - g.size().x) / 2.0;
         if let Some(ig) = ig {
             p.galley(pos2(x, rect.center().y - ig.size().y / 2.0), ig, fg);
             x += iw;

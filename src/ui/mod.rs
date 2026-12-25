@@ -4,6 +4,7 @@
 //! Nothing here touches the disks on the window's own thread: the places for copies are looked up in the
 //! background and kept in `places`, and saving checks the disks in the background before it asks anything.
 mod modal;
+mod releases;
 mod pages;
 #[cfg(test)]
 mod tests;
@@ -235,6 +236,7 @@ pub struct App {
     rst_kit: Option<String>,
     rst_on: [bool; 10],
     about_open: bool,
+    release: releases::Release,
     modal: Option<Modal>,
     modal_fresh: bool,
     toast: Option<(String, Instant)>,
@@ -550,6 +552,7 @@ impl App {
             rst_kit: None,
             rst_on,
             about_open: false,
+            release: releases::Release::Idle,
             modal: None,
             modal_fresh: false,
             toast: None,

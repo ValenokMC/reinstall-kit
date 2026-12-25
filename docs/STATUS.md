@@ -2,6 +2,12 @@
 
 Last updated: 2026-12-25. Also see [`README.md`](../README.md) and [`README.ru.md`](../README.ru.md).
 
+## Release v1.3.1 (2026-12-25)
+
+- Settings → About now checks for program updates only on click. A worker runs system curl without a console, reads the latest GitHub release tag and compares the three numeric version components. Download and release notes open fixed GitHub URLs in the browser. There is no automatic installation or startup request.
+- English and Russian catalogs have 522 matching keys. Headless coverage includes all four check states and browser targets without a network request.
+- Verification: 137 release tests passed, including contrast; zero raw UI literals outside `theme.rs`; `build.ps1 -Installer` built `ReinstallKit.exe` and `ReinstallKit-setup.exe`. Live network and browser behavior remain untested.
+
 ## Release v1.3.0 (2026-12-25)
 
 - Complete UI redesign from scratch under UI Canon (Variant A — Calm Windows Tool) recorded in `DESIGN.md`: replaced the 220px sidebar with top navigation tabs, flat 1px-hairline sections without heavy shadows, responsive paired summary cards (`Backup drive` + `Schedule`), full-width `Backup contents` visible at `1040×700`, and a 2×2 `Restore` grid.
@@ -12,7 +18,8 @@ Last updated: 2026-12-25. Also see [`README.md`](../README.md) and [`README.ru.m
 
 ## Current state
 
-- **Latest release:** **v1.3.0** (2026-12-25) — full UI Canon redesign (Variant A), built and published to GitHub Releases (`ReinstallKit.exe` + `ReinstallKit-setup.exe`).
+- **Latest release:** **v1.3.1** (2026-12-25) — on-demand GitHub Releases update check in Settings → About, built and published to GitHub Releases (`ReinstallKit.exe` + `ReinstallKit-setup.exe`).
+- **Previous release (v1.3.0, 2026-12-25):** full UI Canon redesign (Variant A).
 - **Previous release (v1.2.0, 2026-12-09):** Core copy engine rewrite, dark/light/Windows themes, safe graphics mode, open browser file handling, screen reader support.
 
 ## Where work stopped

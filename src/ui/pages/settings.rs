@@ -1,6 +1,7 @@
 //! Settings: theme, language, transparency, the notification and "About". These are saved at once;
 //! they never touch Task Scheduler. What, where and when are on Home, with the kit's other settings.
-use super::super::theme::sz;
+use super::super::releases::{Release, INSTALLER, PAGE};
+use super::super::theme::{icons, sz};
 use super::super::theme::{font, mono, semi};
 use super::super::widgets::{self, Kind};
 use super::super::App;
@@ -83,12 +84,48 @@ impl App {
             });
             widgets::para(ui, &tr!("ui.set.file"), th.t2);
             ui.add(egui::Label::new(egui::RichText::new(settings_path().display().to_string()).font(mono(sz::MONO)).color(th.t)).wrap());
-            ui.horizontal(|ui| {
+            self.release.poll();
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = sz::S8;
                 open = widgets::small_button(ui, &th, Kind::Secondary, Some(widgets::I_FOLDER), &tr!("ui.openfolder"), true).clicked();
                 let icon = if self.about_open { widgets::I_DOWN } else { widgets::I_RIGHT };
                 toggle = widgets::small_button(ui, &th, Kind::Secondary, Some(icon), &tr!("ui.set.notinkit"), true).clicked();
+                let check = tr!("ui.release.check");
+                let busy = tr!("ui.release.busy");
+                let checking = matches!(self.release, Release::Checking(_));
+                let label = if checking { &busy } else { &check };
+                if widgets::button_sized(ui, &th, Kind::Secondary, Some(widgets::I_SYNC), label, !checking, sz::BTN_SM_H, &check).clicked() {
+                    self.release = Release::start(ui.ctx().clone());
+                    ui.ctx().request_repaint();
+                }
             });
+            if !matches!(self.release, Release::Idle) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = sz::S8;
+                    let link = |ui: &mut egui::Ui, kind, label: &str, url: &str| {
+                        if widgets::small_button(ui, &th, kind, None, label, true).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    };
+                    match &self.release {
+                        Release::Idle => {}
+                        Release::Checking(_) => widgets::text(ui, &tr!("ui.release.checking"), font(sz::BODY), th.t2),
+                        Release::UpToDate => {
+                            widgets::glyph(ui, widgets::I_CHECK, icons(sz::ICON), th.ok);
+                            widgets::text(ui, &tr!("ui.release.current"), font(sz::BODY), th.ok);
+                        }
+                        Release::Available(ver) => {
+                            widgets::text(ui, &tr!("ui.release.available", ver), semi(sz::BODY), th.acct);
+                            link(ui, Kind::Primary, &tr!("ui.release.download"), INSTALLER);
+                            link(ui, Kind::Link, &tr!("ui.release.notes"), PAGE);
+                        }
+                        Release::Error => {
+                            widgets::text(ui, &tr!("ui.release.error"), font(sz::BODY), th.warn);
+                            link(ui, Kind::Link, &tr!("ui.release.page"), PAGE);
+                        }
+                    }
+                });
+            }
             if self.about_open {
                 widgets::para(ui, &tr!("about.not"), th.t);
             }

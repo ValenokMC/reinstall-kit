@@ -1084,3 +1084,44 @@ fn empty_destinations_offer_drive_selection() {
     frame(&ctx, &mut a, size, click_at(choose.center()));
     assert!(a.page == Page::Where && a.job.is_none());
 }
+
+#[test]
+fn settings_release_states_and_links_without_network() {
+    use releases::{Release, INSTALLER, PAGE};
+    let _lock = crate::lang::test_lock();
+    let size = SIZES[1];
+    for lang in LANGS {
+        crate::lang::init(lang);
+        let ctx = new_ctx();
+        let mut a = editing(&ctx, Page::Settings);
+        let out = settle(&ctx, &mut a, size);
+        visible(&out, size, "Русский", "language");
+        visible(&out, size, &tr!("ui.release.check"), "idle");
+        assert!(matches!(a.release, Release::Idle));
+
+        let (tx, rx) = channel();
+        a.release = Release::Checking(rx);
+        let out = settle(&ctx, &mut a, size);
+        visible(&out, size, &tr!("ui.release.busy"), "disabled");
+        visible(&out, size, &tr!("ui.release.checking"), "checking");
+        tx.send(Release::UpToDate).unwrap();
+        let out = settle(&ctx, &mut a, size);
+        visible(&out, size, &tr!("ui.release.current"), "current");
+
+        a.release = Release::Available("1.3.1".into());
+        let out = settle(&ctx, &mut a, size);
+        visible(&out, size, &tr!("ui.release.available", "1.3.1"), "available");
+        let click_link = |a: &mut App, out: &FullOutput, label: &str, url: &str| {
+            let pos = visible(out, size, label, "browser action").center();
+            let out = frame(&ctx, a, size, click_at(pos));
+            assert_eq!(out.platform_output.open_url.unwrap().url, url);
+        };
+        click_link(&mut a, &out, &tr!("ui.release.download"), INSTALLER);
+        click_link(&mut a, &out, &tr!("ui.release.notes"), PAGE);
+
+        a.release = Release::Error;
+        let out = settle(&ctx, &mut a, size);
+        visible(&out, size, &tr!("ui.release.error"), "error");
+        click_link(&mut a, &out, &tr!("ui.release.page"), PAGE);
+    }
+}
